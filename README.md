@@ -56,7 +56,7 @@ TensorRTのエンジンは機種ごとに作り直す必要がある ([docs/setu
 
     direnv allow
 
-必要なツールとgit hookがそろう。TensorRTを使う本体のビルドは、今のところJetsonでだけできる。詳しくは [docs/development.md](docs/development.md)。
+必要なツールとgit hookがそろう。`scripts/check.sh` でテストまで動く。対象はarm64だけで (Apple Silicon、arm64のLinux)、推論はJetsonでだけ動く。詳しくは [docs/development.md](docs/development.md)。
 
 ## ドキュメント
 

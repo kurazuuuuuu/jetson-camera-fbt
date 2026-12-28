@@ -20,9 +20,15 @@ devboxに `git` を入れてあるのは、Nixの環境の中ではmacOS標準�
 
 ## テスト
 
-    cargo test --release
+    scripts/check.sh
 
-`build.rs` がCUDAとTensorRTを必要とするので、今はJetsonでだけビルドできる。macOSで使えるのは `cargo fmt` と、下のドライバのネイティブビルドまで。
+整形、shellcheck、`cargo test`、ドライバとの通信をまとめて確かめる。CI (`.github/workflows/check.yml`、arm64のランナー) とpre-pushも同じものを使う。
+
+CUDAとTensorRTはfeature `tensorrt` (既定で有効) に分けてある。Jetson以外では無効にする。`shim/trt.cpp` の代わりに `shim/trt_none.cpp` が入り、推論エンジンを読む所でエラーになるほかは同じように動く:
+
+    devbox run -- cargo test --release --no-default-features
+
+**CIでは確かめられないもの**: `shim/trt.cpp`、V4L2/CSIカメラ、`nvvidconv` を使う動画の再生、処理時間。変えたらJetsonで確かめる。
 
 ### 記録の再生
 
@@ -34,7 +40,7 @@ devboxに `git` を入れてあるのは、Nixの環境の中ではmacOS標準�
 
 ### ドライバとの通信
 
-SteamVRなしで、模擬vrserverと本物のドライバのコードをつなぐ。Jetsonでは `unshare -rn` の中で、次の2つを同時に動かす:
+SteamVRなしで、模擬vrserverと本物のドライバのコードをつなぐ。Jetson以外では `scripts/check.sh` に含まれる。Jetsonでは動作中の `fbt` とポートが重なるので、`unshare -rn` の中で、次の2つを同時に動かす:
 
     cargo test --release talks_to_the_driver -- --ignored --nocapture
     ./mock_host driver_fbt.so track.txt 秒数 位相
@@ -61,7 +67,7 @@ SteamVRなしで、模擬vrserverと本物のドライバのコードをつな�
 | hook | 内容 |
 |---|---|
 | `pre-commit` | mainへの直接コミット、設置場所ごとの設定・モデル・5 MB超のファイル、`driver/VERSION` の上げ忘れ、`cargo fmt`、`shellcheck` (あれば) |
-| `pre-push` | mainへの直接push、`cargo test --release` (ビルドできる環境だけ。それ以外は飛ばしたと表示する) |
+| `pre-push` | mainへの直接push、`scripts/check.sh` |
 
 どうしても必要な時は `--no-verify` で飛ばせる。
 
@@ -78,5 +84,5 @@ SteamVRなしで、模擬vrserverと本物のドライバのコードをつな�
 | `docs/` | 詳しい理由や手順。上の3つからはリンクだけする |
 
 - `hooks/format.py` 編集した `.rs` に `rustfmt` をかける。構文エラーはClaudeに返す
-- `hooks/session-start.sh` git hookが無効な時と、この環境でビルドできない時にClaudeへ知らせる
+- `hooks/session-start.sh` git hookが無効な時と、Jetson以外で動いている時にClaudeへ知らせる
 - 個人の設定は `.claude/settings.local.json` と `CLAUDE.local.md` に書く (gitに入れない)

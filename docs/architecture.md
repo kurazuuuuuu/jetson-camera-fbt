@@ -26,7 +26,7 @@
 | `detect.rs` | 人の検出 | TensorRT |
 | `pose.rs` | 姿勢推定の結果の復号。RTMW3Dの奥行きは `(bin / (bins/2) - 1) * 2.1744869` m (MMPose SimCC3DLabel) | TensorRT |
 | `head.rs`, `shim/head.cpp` | DLA用モデルの後段をCPUで計算 | arm64 (fp16) |
-| `trt.rs`, `shim/trt.cpp` | TensorRTの薄いラッパー | CUDA / TensorRT |
+| `trt.rs`, `shim/trt.cpp` | TensorRTの薄いラッパー。feature `tensorrt` が無効なら `shim/trt_none.cpp` | CUDA / TensorRT |
 | `pipeline.rs` | 上の処理を重ねる。誰もいない間は毎秒約10回だけ人を探す | |
 | `filter.rs` | 1〜2フレームだけ飛んだ検出を3D化の前に捨て (`Gate`)、信頼度の低い関節ほど強く平滑化 | |
 | `calib.rs` | カメラの位置・傾き・遅延の自動推定 | |

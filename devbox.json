@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.18.4/.schema/devbox.schema.json",
+  "packages": {
+    "git": "latest",
+    "cargo": "latest",
+    "rustc": "latest",
+    "rustfmt": "latest",
+    "clippy": "latest",
+    "pkg-config": "latest",
+    "glib": { "version": "latest", "outputs": ["out", "dev"] },
+    "gst_all_1.gstreamer": { "version": "latest", "outputs": ["out", "dev"] },
+    "gst_all_1.gst-plugins-base": { "version": "latest", "outputs": ["out", "dev"] },
+    "gst_all_1.gst-plugins-good": { "version": "latest", "outputs": ["out"] },
+    "libjpeg_turbo": { "version": "latest", "outputs": ["out", "dev"] },
+    "python3": { "version": "latest", "disable_plugin": true },
+    "shellcheck": "latest"
+  }
+}

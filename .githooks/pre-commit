@@ -1,0 +1,42 @@
+#!/bin/bash
+# Enabled by .envrc, or with: git config core.hooksPath .githooks
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+bad=0
+fail() { echo "pre-commit: $*" >&2; bad=1; }
+
+if [ "$(git symbolic-ref --short -q HEAD)" = main ] && git rev-parse -q --verify HEAD >/dev/null; then
+    fail "mainへ直接コミットしない。先に git switch -c <ブランチ名>"
+fi
+
+rust=0
+scripts=()
+while IFS= read -r -d '' f; do
+    case $f in
+        *.conf | *.conf.views.npz | *.engine | *.onnx | *.head | recordings/* | models/*)
+            fail "$f は設置場所ごとのデータか大きなモデルなので、コミットしない" ;;
+    esac
+    size=$(git cat-file -s ":$f" 2>/dev/null || echo 0)
+    [ "$size" -le 5242880 ] || fail "$f は5 MBを超えている"
+    case $f in
+        *.rs) rust=1 ;;
+        *.sh | .githooks/*) scripts+=("$f") ;;
+    esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+# The same files as in the checksum of driver/build.sh. Compared with main, so that raising the
+# version once per branch is enough.
+base=$(git merge-base HEAD origin/main 2>/dev/null || git rev-parse -q --verify HEAD)
+if [ -n "$base" ] &&
+    ! git diff --cached --quiet "$base" -- driver/driver.cpp driver/openvr driver/pkg ':!driver/pkg/fbt/VERSION' &&
+    git diff --cached --quiet "$base" -- driver/VERSION; then
+    fail "ドライバが変わっている。driver/VERSION を上げる"
+fi
+
+if [ $rust = 1 ]; then
+    cargo fmt --check >/dev/null || fail "整形されていない。cargo fmt を実行して git add し直す"
+fi
+if [ ${#scripts[@]} -gt 0 ] && command -v shellcheck >/dev/null; then
+    shellcheck -S warning "${scripts[@]}" >&2 || fail "shellcheck の指摘を直す"
+fi
+exit $bad

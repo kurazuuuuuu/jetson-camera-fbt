@@ -9,3 +9,7 @@ __pycache__/
 *.conf
 *.conf.views.npz
 driver/pkg/fbt/bin/
+.claude/settings.local.json
+.devbox/
+.direnv/
+CLAUDE.local.md

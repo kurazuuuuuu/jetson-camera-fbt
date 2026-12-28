@@ -85,7 +85,7 @@ impl Stand {
     }
 
     /// Moves `joints` and the directions of hips, chest and feet towards the ideal pose while the
-    /// arms are held out. `h` is the stature.
+    /// arms are held out. `h` is the stature. Returns how far, 0 to 1.
     pub fn step(
         &mut self,
         seen: Option<Seen>,
@@ -93,13 +93,13 @@ impl Stand {
         dt: f32,
         joints: &mut Vec<Option<V3>>,
         facing: &mut Option<[V3; 4]>,
-    ) {
+    ) -> f32 {
         let Some((seen, (pose, ahead))) = seen.and_then(|s| {
             let i = ideal(&self.shape, &s, h)?;
             Some((s, i))
         }) else {
             *self = Self::new(self.shape);
-            return;
+            return 0.0;
         };
         self.held = if self.arms(&seen, h) == self.on {
             0.0
@@ -112,11 +112,11 @@ impl Stand {
         self.weight += (dt / BLEND).min(1.0) * (f32::from(self.on) - self.weight);
         let w = self.weight;
         if w < 0.01 {
-            return;
+            return 0.0;
         }
         if joints.len() < pose.len() {
             if !self.on {
-                return;
+                return 0.0;
             }
             *joints = vec![None; pose.len()];
         }
@@ -129,6 +129,7 @@ impl Stand {
             };
         }
         *facing = Some(facing.map_or(ahead, |f| std::array::from_fn(|i| mix(f[i], ahead[i]))));
+        w
     }
 }
 

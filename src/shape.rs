@@ -16,11 +16,15 @@ macro_rules! shape {
         }
 
         impl Shape {
-            fn field(&mut self, name: &str) -> Option<&mut f32> {
+            pub fn field(&mut self, name: &str) -> Option<&mut f32> {
                 match name {
                     $(stringify!($name) => Some(&mut self.$name),)*
                     _ => None,
                 }
+            }
+
+            pub fn values(&self) -> Vec<(&'static str, f32)> {
+                vec![$((stringify!($name), self.$name),)*]
             }
         }
     };

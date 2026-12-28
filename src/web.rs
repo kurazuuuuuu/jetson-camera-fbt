@@ -1,5 +1,6 @@
 //! Browser preview, settings and driver download. Plain HTTP/1.1, one thread per connection.
 use crate::capture::Frame;
+use crate::record::Disk;
 use crate::solve::Lens;
 use crate::steamvr::peer_allowed;
 use anyhow::{Context, Result};
@@ -15,7 +16,7 @@ const BOARD: &str = include_str!("../web/board.html");
 const MAX_CONNECTIONS: usize = 16;
 const PREVIEW_WIDTH: usize = 640;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub user_height: f32,
     pub hfov: f32,
@@ -26,8 +27,20 @@ pub struct Settings {
     pub elbows: f32,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            user_height: 1.7,
+            hfov: 70.0,
+            cam_height: 1.0,
+            cam_pitch: 0.0,
+            elbows: 0.0,
+        }
+    }
+}
+
 impl Settings {
-    fn fields(&mut self) -> [(&'static str, &mut f32, f32, f32); 5] {
+    pub fn fields(&mut self) -> [(&'static str, &mut f32, f32, f32); 5] {
         [
             ("user_height", &mut self.user_height, 1.0, 2.3),
             ("hfov", &mut self.hfov, 30.0, 150.0),
@@ -90,6 +103,7 @@ pub struct Shared {
     calibrating: AtomicBool,
     /// Last status line of the calibrator, JSON.
     calibration: Mutex<String>,
+    disk: Disk,
 }
 
 impl Shared {
@@ -99,6 +113,7 @@ impl Shared {
         driver_zip: PathBuf,
         calibrator: PathBuf,
         lan: bool,
+        disk: Disk,
     ) -> Self {
         let lens_path = settings_path.with_file_name("lens.conf");
         Self {
@@ -116,6 +131,7 @@ impl Shared {
             calibrator,
             calibrating: AtomicBool::new(false),
             calibration: Mutex::new("{}".into()),
+            disk,
         }
     }
 
@@ -166,9 +182,7 @@ impl Shared {
     }
 
     fn save(&self, s: Settings) {
-        if let Err(e) = std::fs::write(&self.settings_path, s.to_text()) {
-            eprintln!("saving {}: {e}", self.settings_path.display());
-        }
+        self.disk.save(&self.settings_path, s.to_text());
     }
 }
 
@@ -518,13 +532,7 @@ mod tests {
 
     #[test]
     fn settings_reject_bad_values() {
-        let mut s = Settings {
-            user_height: 1.7,
-            hfov: 70.0,
-            cam_height: 1.0,
-            cam_pitch: 0.0,
-            elbows: 0.0,
-        };
+        let mut s = Settings::default();
         s.apply("user_height=1.62&hfov=999&cam_pitch=NaN&bogus=1");
         assert_eq!((s.user_height, s.hfov, s.cam_pitch), (1.62, 70.0, 0.0));
         let mut t = Settings {

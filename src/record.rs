@@ -705,6 +705,8 @@ mod tests {
         clean(r);
     }
 
+    /// macOS has no /dev/full.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_write_leaves_no_later_file_ahead() {
         // The first says at once that it is full, the second only when asked whether all is safe.

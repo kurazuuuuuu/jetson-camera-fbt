@@ -58,6 +58,7 @@ extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn raise(sig: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    #[cfg(target_os = "linux")]
     fn prctl(option: i32, ...) -> i32;
     fn getppid() -> i32;
     fn _exit(code: i32) -> !;
@@ -68,6 +69,7 @@ const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
+#[cfg(target_os = "linux")]
 const PR_SET_PDEATHSIG: i32 = 1;
 
 pub fn stopping() -> bool {
@@ -120,7 +122,7 @@ pub fn must_finish() {
 static REPORT: Mutex<Option<std::io::Stdout>> = Mutex::new(None);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether this process is the child. It then follows its parent into the grave.
+/// Whether this process is the child. It then follows its parent into the grave, on Linux.
 pub fn supervised() -> bool {
     let Ok(parent) = std::env::var(CHILD) else {
         return false;
@@ -128,6 +130,7 @@ pub fn supervised() -> bool {
     WATCHED.store(true, Relaxed);
     // SAFETY: plain system calls.
     unsafe {
+        #[cfg(target_os = "linux")]
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         // It may have died before that.
         if getppid().to_string() != parent {
@@ -500,6 +503,9 @@ mod tests {
             (&[(0, SIGINT), (330, SIGINT)], false),
         ];
         for (k, (signals, finishes)) in cases.into_iter().enumerate() {
+            if signals[0].1 == SIGKILL && !cfg!(target_os = "linux") {
+                continue;
+            }
             let mark = std::env::temp_dir().join(format!("fbt-{}-mark{k}", std::process::id()));
             let _ = std::fs::remove_file(&mark);
             let mut c = Command::new(std::env::current_exe().unwrap())

@@ -157,7 +157,7 @@ impl Picture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jetson"))]
 mod tests {
     use super::*;
     use crate::{image, jpeg};

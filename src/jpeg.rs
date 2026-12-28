@@ -136,10 +136,24 @@ impl Decoder {
     }
 }
 
-/// Cuts a picture into up to `n` pictures below each other, with their heights. Only possible if
-/// it has a restart marker after every row of blocks, as those of many USB cameras have. None if
-/// anything is unusual or damaged; decoding it as a whole then tells what is wrong.
-fn split(jpeg: &[u8], w: usize, h: usize, n: usize) -> Option<Vec<(Vec<u8>, usize)>> {
+/// Where the parts of a picture are that has a restart marker after every row of blocks.
+struct Layout {
+    height_at: usize,
+    /// End of the headers.
+    data: usize,
+    /// Height of a row of blocks.
+    down: usize,
+    starts: Vec<usize>,
+    end: usize,
+}
+
+/// Whether this is a w x h picture with all of its rows. False also for unusual pictures.
+pub fn complete(jpeg: &[u8], w: usize, h: usize) -> bool {
+    layout(jpeg, w, h).is_some()
+}
+
+/// None if anything is unusual or damaged.
+fn layout(jpeg: &[u8], w: usize, h: usize) -> Option<Layout> {
     let word = |i: usize| Some(usize::from(*jpeg.get(i)?) << 8 | usize::from(*jpeg.get(i + 1)?));
     let (mut at, mut frame, mut interval) = (2, None, 0);
     let data = loop {
@@ -186,10 +200,27 @@ fn split(jpeg: &[u8], w: usize, h: usize, n: usize) -> Option<Vec<(Vec<u8>, usiz
             _ => return None,
         }
     };
-    let rows = h.div_ceil(down);
-    if starts.len() != rows {
-        return None;
-    }
+    (starts.len() == h.div_ceil(down)).then_some(Layout {
+        height_at,
+        data,
+        down,
+        starts,
+        end,
+    })
+}
+
+/// Cuts a picture into up to `n` pictures below each other, with their heights. Only possible if
+/// it has a restart marker after every row of blocks, as those of many USB cameras have. None if
+/// anything is unusual or damaged; decoding it as a whole then tells what is wrong.
+fn split(jpeg: &[u8], w: usize, h: usize, n: usize) -> Option<Vec<(Vec<u8>, usize)>> {
+    let Layout {
+        height_at,
+        data,
+        down,
+        starts,
+        end,
+    } = layout(jpeg, w, h)?;
+    let rows = starts.len();
     // Markers count from 0 to 7 again and again, and each part has to start with 0.
     let step = rows.div_ceil(n).next_multiple_of(8);
     let cut = |first: usize| {

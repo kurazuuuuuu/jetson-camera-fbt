@@ -378,7 +378,7 @@ fn handle(mut s: TcpStream, sh: &Arc<Shared>) -> std::io::Result<()> {
             sh.video_viewers.fetch_sub(1, Relaxed);
             match found {
                 Some(f) => {
-                    let jpg = encode(&f, f.w, 95).map_err(std::io::Error::other)?;
+                    let jpg = encode(&f, f.w, 95)?;
                     respond(&mut s, "200 OK", "image/jpeg", "", &jpg)
                 }
                 None => respond(&mut s, "503 Service Unavailable", TEXT, "", b"no frame"),
@@ -470,10 +470,7 @@ fn frames(mut s: TcpStream, sh: &Shared) -> std::io::Result<()> {
         let (json, jpg) = if seq == seen {
             (String::new(), vec![])
         } else {
-            let jpg = frame
-                .map(|f| encode(&f, PREVIEW_WIDTH, 70))
-                .transpose()
-                .map_err(std::io::Error::other)?;
+            let jpg = frame.map(|f| encode(&f, PREVIEW_WIDTH, 70)).transpose()?;
             (state.to_string(), jpg.unwrap_or_default())
         };
         seen = seq;
@@ -486,23 +483,23 @@ fn frames(mut s: TcpStream, sh: &Shared) -> std::io::Result<()> {
     }
 }
 
-fn encode(f: &Frame, width: usize, quality: u8) -> Result<Vec<u8>, jpeg_encoder::EncodingError> {
+fn encode(f: &Frame, width: usize, quality: u8) -> std::io::Result<Vec<u8>> {
     let k = f.w.div_ceil(width).max(1);
     let (w, h) = (f.w / k, f.h / k);
     let mut px = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let o = (y * k * f.w + x * k) * 4;
-            px.extend_from_slice(&f.data[o..o + 4]);
+    f.with_pixels(|data| {
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * k * f.w + x * k) * 4;
+                px.extend_from_slice(&data[o..o + 4]);
+            }
         }
-    }
+    })
+    .map_err(std::io::Error::other)?;
     let mut out = vec![];
-    jpeg_encoder::Encoder::new(&mut out, quality).encode(
-        &px,
-        w as u16,
-        h as u16,
-        jpeg_encoder::ColorType::Bgra,
-    )?;
+    jpeg_encoder::Encoder::new(&mut out, quality)
+        .encode(&px, w as u16, h as u16, jpeg_encoder::ColorType::Bgra)
+        .map_err(std::io::Error::other)?;
     Ok(out)
 }
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Everything that must pass before a PR. Used by CI, pre-push and Claude Code.
-# On the Jetson with TensorRT; elsewhere without it, inside devbox.
+# On the Jetson with everything; elsewhere without the "jetson" feature, inside devbox.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -41,7 +41,7 @@ driver_link() {
 
 check "cargo fmt" cargo fmt --check
 if command -v shellcheck >/dev/null; then
-    check "shellcheck" shellcheck -S warning run.sh driver/build.sh scripts/*.sh .githooks/* .claude/hooks/*.sh
+    check "shellcheck" shellcheck -S warning run.sh driver/build.sh scripts/*.sh tools/engine/*.sh .githooks/* .claude/hooks/*.sh
 fi
 check "cargo test" cargo test --release "${features[@]}"
 # Uses a fixed port, which a running tracker on the Jetson already has.

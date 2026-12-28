@@ -1,24 +1,101 @@
 //! GStreamer frame source (file, V4L2 or CSI camera) delivering BGRx frames.
-use crate::jpeg;
+use crate::image::{self, Crop, Norm};
+use crate::{hwjpeg, jpeg};
 use anyhow::{bail, ensure, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks};
 use gstreamer_video::{VideoFrameExt, VideoFrameRef, VideoInfo};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Frame {
     pub w: usize,
     pub h: usize,
-    /// Tightly packed BGRx.
-    pub data: jpeg::Pixels,
+    pub data: Data,
     /// Presentation time in seconds.
     pub t: f64,
     /// When the picture reached this machine, before decoding it or waiting for the GPU.
     pub at: Instant,
-    /// The picture as the camera sent it, if `keep_jpeg` is set.
+    /// The picture as the camera sent it, if `keep_jpeg` is set or only the circuit decoded it.
     pub jpeg: Option<Vec<u8>>,
+}
+
+pub enum Data {
+    /// Tightly packed BGRx.
+    Pixels(jpeg::Pixels),
+    Circuit(hwjpeg::Picture),
+}
+
+impl Frame {
+    /// Hands the pixels to `f`, decoding them on the CPU if they are not in its memory.
+    pub fn with_pixels<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        if let Data::Pixels(p) = &self.data {
+            return Ok(f(p));
+        }
+        let j = self.jpeg.as_ref().context("the JPEG was not kept")?;
+        Ok(f(&jpeg::Decoder::new()?.decode(j, self.w, self.h)?))
+    }
+
+    /// The input of a network with floats; `out` is a buffer of its engine.
+    pub fn crop_to_chw(
+        &self,
+        c: Crop,
+        w: usize,
+        h: usize,
+        n: &Norm,
+        out: &mut [f32],
+    ) -> Result<()> {
+        if let Data::Circuit(p) = &self.data {
+            // SAFETY: a buffer of an engine is pinned.
+            match unsafe { p.crop_to_chw(c, w, h, n, out) } {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    FALLBACKS.fetch_add(1, Relaxed);
+                    eprintln!("using the CPU for this picture: {e:#}");
+                }
+            }
+        }
+        let r = self.with_pixels(|p| image::crop_to_chw((p, self.w, self.h), c, w, h, n, out));
+        self.or_blank(r, out, 0.0)
+    }
+
+    /// The input of a network with halves; `out` is a buffer of its engine.
+    pub fn crop_to_half(
+        &self,
+        c: Crop,
+        w: usize,
+        h: usize,
+        n: &Norm,
+        out: &mut [[u16; 16]],
+    ) -> Result<()> {
+        if let Data::Circuit(p) = &self.data {
+            // SAFETY: as above.
+            match unsafe { p.crop_to_half(c, w, h, n, out) } {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    FALLBACKS.fetch_add(1, Relaxed);
+                    eprintln!("using the CPU for this picture: {e:#}");
+                }
+            }
+        }
+        let r = self.with_pixels(|p| image::crop_to_half((p, self.w, self.h), c, w, h, n, out));
+        self.or_blank(r, out, [0; 16])
+    }
+
+    /// The circuit does not notice damaged pictures, but the CPU does. One of them is no reason to
+    /// end; nobody will be found in it.
+    fn or_blank<T: Copy>(&self, r: Result<()>, out: &mut [T], blank: T) -> Result<()> {
+        match (r, &self.data) {
+            (Err(e), Data::Circuit(_)) => {
+                eprintln!("damaged picture: {e:#}");
+                out.fill(blank);
+                Ok(())
+            }
+            (r, _) => r,
+        }
+    }
 }
 
 /// The newest picture of a live source, still compressed if the camera sends JPEG.
@@ -74,14 +151,111 @@ fn device(input: &str) -> String {
     found.map_or(input.into(), |p| p.to_string_lossy().into_owned())
 }
 
+/// The JPEG circuit, with a new decoder after every failure: it fails now and then for no visible
+/// reason, and a new one works again.
+pub struct Circuit {
+    dec: Option<hwjpeg::Decoder>,
+    errors: u32,
+    /// Pictures since the last failure.
+    good: u32,
+    /// When to try again after giving up.
+    retry: Instant,
+    /// Unusual pictures in a row; None once that was reported.
+    unusual: Option<u32>,
+}
+
+impl Circuit {
+    /// Failures before the CPU takes over for a while. They are forgotten after some good pictures.
+    const MAX_ERRORS: u32 = 10;
+    const FORGET: u32 = 100;
+    const PAUSE: Duration = Duration::from_secs(60);
+
+    pub fn new() -> Self {
+        Self {
+            dec: None,
+            errors: 0,
+            good: 0,
+            retry: Instant::now(),
+            unusual: Some(0),
+        }
+    }
+
+    /// None if the CPU has to do it.
+    fn decode(&mut self, jpeg: &[u8], w: usize, h: usize) -> Option<hwjpeg::Picture> {
+        if !jpeg::complete(jpeg, w, h) {
+            self.unusual = self.unusual.and_then(|n| {
+                if n < 30 {
+                    return Some(n + 1);
+                }
+                eprintln!("the JPEG circuit cannot be used for this camera's kind of JPEG");
+                None
+            });
+            return None;
+        }
+        self.unusual = self.unusual.map(|_| 0);
+        if self.dec.is_none() {
+            if Instant::now() < self.retry {
+                return None;
+            }
+            match hwjpeg::Decoder::new() {
+                Ok(d) => self.dec = Some(d),
+                Err(e) => {
+                    self.give_up(format!("{e:#}"));
+                    return None;
+                }
+            }
+        }
+        match self.dec.as_ref()?.decode(jpeg, w, h) {
+            Ok(p) => {
+                self.good += 1;
+                if self.good >= Self::FORGET {
+                    (self.good, self.errors) = (0, 0);
+                }
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!("using the CPU for this picture: {e:#}");
+                self.dec = None;
+                self.good = 0;
+                self.errors += 1;
+                if self.errors > Self::MAX_ERRORS {
+                    self.give_up("too many failures".into());
+                }
+                None
+            }
+        }
+    }
+
+    fn give_up(&mut self, why: String) {
+        eprintln!(
+            "decoding JPEG on the CPU for {} s: {why}",
+            Self::PAUSE.as_secs()
+        );
+        self.errors = 0;
+        self.retry = Instant::now() + Self::PAUSE;
+    }
+}
+
+/// Whether the input is a camera and not a file.
+pub fn is_live(input: &str) -> bool {
+    ["/dev/video", "csi:", "gst:"]
+        .iter()
+        .any(|p| input.starts_with(p))
+}
+
 pub struct Capture {
     pipeline: gst::Element,
     sink: AppSink,
     /// Live sources only.
     newest: Option<Arc<Newest>>,
     jpeg: jpeg::Decoder,
+    /// Tried first if there is one.
+    pub circuit: Option<Circuit>,
     pub keep_jpeg: bool,
 }
+
+/// How often the CPU had to cut out a part of a picture that the circuit had decoded.
+pub static FALLBACKS: AtomicU32 = AtomicU32::new(0);
 
 /// Damaged pictures in a row before the camera counts as broken.
 const MAX_BAD: usize = 100;
@@ -106,8 +280,7 @@ impl Capture {
     pub fn open(input: &str, w: u32, h: u32, fps: Option<u32>, realtime: bool) -> Result<Self> {
         gst::init()?;
         let input = &device(input);
-        let live =
-            input.starts_with("/dev/") || input.starts_with("csi:") || input.starts_with("gst:");
+        let live = is_live(input);
         let desc = format!(
             "{} ! capsfilter caps=\"image/jpeg; video/x-raw,format=BGRx\" ! appsink name=sink sync={realtime} max-buffers={} drop={live}",
             source_desc(input, w, h, fps),
@@ -141,6 +314,7 @@ impl Capture {
             sink,
             newest,
             jpeg: jpeg::Decoder::new()?,
+            circuit: None,
             keep_jpeg: false,
         })
     }
@@ -174,13 +348,23 @@ impl Capture {
             let t = seconds(buf);
             // USB cameras send a damaged picture now and then; the next one is close behind.
             let map = buf.map_readable()?;
+            if let Some(p) = self.circuit.as_mut().and_then(|c| c.decode(&map, w, h)) {
+                return Ok(Some(Frame {
+                    w,
+                    h,
+                    data: Data::Circuit(p),
+                    t,
+                    at,
+                    jpeg: Some(map.to_vec()),
+                }));
+            }
             match self.jpeg.decode(&map, w, h) {
                 Ok(data) => {
                     let jpeg = self.keep_jpeg.then(|| map.to_vec());
                     return Ok(Some(Frame {
                         w,
                         h,
-                        data,
+                        data: Data::Pixels(data),
                         t,
                         at,
                         jpeg,
@@ -207,7 +391,7 @@ impl Capture {
         Ok(Frame {
             w,
             h,
-            data: data.into(),
+            data: Data::Pixels(data.into()),
             t,
             at,
             jpeg: None,
@@ -243,11 +427,83 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(40));
             let asked = Instant::now();
             let old = c.next().unwrap().unwrap();
-            assert_eq!(old.data.len(), 320 * 240 * 4);
+            assert_eq!(old.with_pixels(|p| p.len()).unwrap(), 320 * 240 * 4);
             let new = c.next().unwrap().unwrap();
             assert!(new.at >= asked && new.t > old.t);
         }
         while c.next().unwrap().is_some() {}
+    }
+
+    #[test]
+    fn files_are_not_cameras() {
+        assert!(is_live("/dev/video1") && is_live("csi:0"));
+        assert!(!is_live("/dev/shm/a.mp4") && !is_live("a.mp4"));
+    }
+
+    /// Needs the Jetson.
+    #[test]
+    #[ignore]
+    fn circuit_recovers_from_failures() {
+        let encode = |kind, bytes: usize| {
+            let mut out = vec![];
+            let mut e = jpeg_encoder::Encoder::new(&mut out, 90);
+            e.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_1);
+            e.set_restart_interval(if bytes == 1 { 160 } else { 80 });
+            let data: Vec<u8> = (0..1280 * 720 * bytes).map(|i| (i / 999) as u8).collect();
+            e.encode(&data, 1280, 720, kind).unwrap();
+            out
+        };
+        let good = encode(jpeg_encoder::ColorType::Rgb, 3);
+        // Complete, but the circuit's output is not of the expected kind.
+        let grey = encode(jpeg_encoder::ColorType::Luma, 1);
+        assert!(jpeg::complete(&good, 1280, 720) && jpeg::complete(&grey, 1280, 720));
+        let mut c = Circuit::new();
+        for _ in 0..3 {
+            assert!(c.decode(&good, 1280, 720).is_some());
+            assert!(c.decode(&grey, 1280, 720).is_none());
+        }
+        assert!(c.decode(&good[..good.len() / 2], 1280, 720).is_none());
+        // Failures far apart never add up.
+        for _ in 0..15 {
+            assert!(c.decode(&grey, 1280, 720).is_none());
+            assert!((0..=Circuit::FORGET).all(|_| c.decode(&good, 1280, 720).is_some()));
+        }
+        // Too many: the CPU takes over, but not for ever.
+        for _ in 0..=Circuit::MAX_ERRORS {
+            c.decode(&grey, 1280, 720);
+        }
+        assert!(c.decode(&good, 1280, 720).is_none());
+        c.retry = Instant::now();
+        assert!(c.decode(&good, 1280, 720).is_some());
+        // An old picture is gone from the circuit; the CPU takes over for it.
+        let old = c.decode(&good, 1280, 720).unwrap();
+        c.decode(&good, 1280, 720).unwrap();
+        let mut f = Frame {
+            w: 1280,
+            h: 720,
+            data: Data::Circuit(old),
+            t: 0.0,
+            at: Instant::now(),
+            jpeg: Some(good.clone()),
+        };
+        let n = Norm {
+            order: [2, 1, 0],
+            mean: [0.0; 3],
+            std: [1.0; 3],
+            pad: 0.0,
+        };
+        let at = Crop {
+            x0: 9.0,
+            y0: 9.0,
+            step: 2.0,
+        };
+        let mut out = vec![-1.0; 3 * 64 * 64];
+        f.crop_to_chw(at, 64, 64, &n, &mut out).unwrap();
+        assert!(out.iter().any(|v| *v > 50.0));
+        // Nor can the CPU decode this one, which is no reason to fail.
+        f.jpeg = Some(good[..good.len() / 2].to_vec());
+        f.crop_to_chw(at, 64, 64, &n, &mut out).unwrap();
+        assert!(out.iter().all(|v| *v == 0.0));
     }
 
     #[test]

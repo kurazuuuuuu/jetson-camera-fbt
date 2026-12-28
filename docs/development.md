@@ -24,11 +24,11 @@ devboxに `git` を入れてあるのは、Nixの環境の中ではmacOS標準�
 
 整形、shellcheck、`cargo test`、ドライバとの通信をまとめて確かめる。CI (`.github/workflows/check.yml`、arm64のランナー) とpre-pushも同じものを使う。
 
-CUDAとTensorRTはfeature `tensorrt` (既定で有効) に分けてある。Jetson以外では無効にする。`shim/trt.cpp` の代わりに `shim/trt_none.cpp` が入り、推論エンジンを読む所でエラーになるほかは同じように動く:
+TensorRTとJPEG専用回路はfeature `jetson` (既定で有効) に分けてある。Jetson以外では無効にする。`shim/trt.cpp` と `shim/nvjpg.cpp` の代わりに `shim/no_jetson.cpp` が入り、推論エンジンを読む所でエラーになる。それ以外は同じコードが動く:
 
     devbox run -- cargo test --release --no-default-features
 
-**CIでは確かめられないもの**: `shim/trt.cpp`、V4L2/CSIカメラ、`nvvidconv` を使う動画の再生、処理時間。変えたらJetsonで確かめる。
+**CIでは確かめられないもの**: `shim/trt.cpp`、JPEG専用回路 (`src/hwjpeg.rs`、`shim/nvjpg.cpp`、`shim/crop.cu`)、V4L2/CSIカメラ、`nvvidconv` を使う動画の再生、処理時間。変えたらJetsonで確かめる。
 
 ### 記録の再生
 

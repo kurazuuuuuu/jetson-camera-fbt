@@ -1,6 +1,6 @@
 //! RTMDet-nano person detector (raw head outputs).
 use crate::capture::Frame;
-use crate::image::{crop_to_chw, Crop, Norm};
+use crate::image::{Crop, Norm};
 use crate::trt::{Engine, Slot};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
@@ -61,7 +61,7 @@ impl Detector {
         };
         let mut slot = self.slot.take().context("detector failed before")?;
         let input = self.eng.input_mut(&mut slot);
-        crop_to_chw(f, crop, self.size, self.size, &NORM, input);
+        f.crop_to_chw(crop, self.size, self.size, &NORM, input)?;
         let slot = self.slot.insert(self.eng.wait(self.eng.submit(slot)?)?);
         let mut best: Option<(f32, Box4)> = None;
         for (s, c, r) in HEADS {

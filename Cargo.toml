@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["tensorrt"]
-# Inference on the Jetson. Without it everything else can be built and tested on any arm64 machine.
-tensorrt = []
+default = ["jetson"]
+# TensorRT and the JPEG circuit. Everything else can be built and tested on any arm64 machine.
+jetson = []
 
 [dependencies]
 anyhow = "1"

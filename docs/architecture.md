@@ -21,15 +21,15 @@
 | ファイル | 役割 | Jetson依存 |
 |---|---|---|
 | `main.rs` | 引数、メインループ、記録の再生テスト | |
-| `supervise.rs` | 見張り役。本体を子プロセスで動かし、落ちるか止まったら起動し直す | Linux (`prctl`) |
+| `supervise.rs` | 見張り役。本体を子プロセスで動かし、落ちるか止まったら起動し直す。見張り役が強制終了された時に本体も終わるのはLinuxだけ (`prctl`) | |
 | `capture.rs` | GStreamerからのフレーム取得 | V4L2 / CSI / nvvidconv |
-| `hwjpeg.rs`, `shim/nvjpg.cpp`, `shim/crop.cu` | JPEG専用回路での展開と、GPUでの切り出し | NVJPG / CUDA |
+| `hwjpeg.rs`, `shim/nvjpg.cpp`, `shim/crop.cu` | JPEG専用回路での展開と、GPUでの切り出し。feature `jetson` が無効なら `shim/no_jetson.cpp` | NVJPG / CUDA |
 | `jpeg.rs`, `shim/jpeg.cpp` | libjpeg-turboでの展開。専用回路が使えない時の代わり | |
 | `image.rs` | CPUでの切り出しと正規化。`shim/crop.cu` と揃える | arm64 |
 | `detect.rs` | 人の検出 | TensorRT |
 | `pose.rs` | 姿勢推定の結果の復号。RTMW3Dの奥行きは `(bin / (bins/2) - 1) * 2.1744869` m (MMPose SimCC3DLabel) | TensorRT |
 | `head.rs`, `shim/head.cpp` | DLA用モデルの後段をCPUで計算 | arm64 (fp16) |
-| `trt.rs`, `shim/trt.cpp` | TensorRTの薄いラッパー。feature `tensorrt` が無効なら `shim/trt_none.cpp` | CUDA / TensorRT |
+| `trt.rs`, `shim/trt.cpp` | TensorRTの薄いラッパー。feature `jetson` が無効なら `shim/no_jetson.cpp` | CUDA / TensorRT |
 | `pipeline.rs` | 上の処理を重ねる。誰もいない間は毎秒約10回だけ人を探す | |
 | `filter.rs` | 1〜2フレームだけ飛んだ検出を3D化の前に捨て (`Gate`)、信頼度の低い関節ほど強く平滑化 | |
 | `calib.rs` | カメラの位置・傾き・遅延の自動推定 | |

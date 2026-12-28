@@ -6,7 +6,7 @@
 
 - 全部: `scripts/check.sh`。Jetsonでもそれ以外でも動き、CIとpre-pushも同じものを使う
 - テスト1つだけ: `cargo test --release legs::tests::reaching_arm`。Jetson以外では `devbox run -- cargo test --release --no-default-features …`
-- 推論 (`shim/trt.cpp`) とJetsonのカメラ入力は、Jetsonでしかビルドも確認もできない。そこを変えて実機で試していない時は、報告に書く
+- 推論 (`shim/trt.cpp`)、JPEG専用回路 (`src/hwjpeg.rs`)、Jetsonのカメラ入力は、Jetsonでしかビルドも確認もできない。そこを変えて実機で試していない時は、報告に書く
 - 3D化の変更は、記録の再生で前後の出力を比べる (`docs/development.md`)
 
 ## 決めごと

@@ -1,5 +1,6 @@
 // Minimal C ABI over the TensorRT 8.5 runtime. Static shapes, float32 or half I/O.
-// Half bindings are those of NVDLA engines, in its layout: 16 channels interleaved per pixel.
+// Half bindings are those of NVDLA engines, in its layout: 16 channels interleaved per pixel. The
+// NVDLA works on the host buffers directly, which gives the same results and saves two copies.
 //
 // Every engine has one or more slots, each with its own buffers, so that one inference can be
 // prepared or read while another one runs. Inferences run in the order they were submitted.
@@ -101,6 +102,10 @@ struct FbtEngine {
                 cu(cudaMallocHost(&b.host.back(), b.bytes), "cudaMallocHost");
                 std::memset(b.host.back(), 0, b.bytes);
                 b.dev.push_back(nullptr);
+                if (b.half) {
+                    bindings[s].push_back(b.host.back());
+                    continue;
+                }
                 cu(cudaMalloc(&b.dev.back(), b.bytes), "cudaMalloc");
                 bindings[s].push_back(b.dev.back());
             }
@@ -112,10 +117,10 @@ struct FbtEngine {
         std::lock_guard<std::mutex> l(submitting);
         cu(cudaSetDevice(0), "cudaSetDevice");
         for (auto& b : io)
-            if (b.input) cu(cudaMemcpyAsync(b.dev[s], b.host[s], b.bytes, cudaMemcpyHostToDevice, stream), "h2d");
+            if (b.input && !b.half) cu(cudaMemcpyAsync(b.dev[s], b.host[s], b.bytes, cudaMemcpyHostToDevice, stream), "h2d");
         if (!ctx->enqueueV2(bindings[s].data(), stream, nullptr)) throw std::runtime_error("enqueueV2 failed");
         for (auto& b : io)
-            if (!b.input) cu(cudaMemcpyAsync(b.host[s], b.dev[s], b.bytes, cudaMemcpyDeviceToHost, stream), "d2h");
+            if (!b.input && !b.half) cu(cudaMemcpyAsync(b.host[s], b.dev[s], b.bytes, cudaMemcpyDeviceToHost, stream), "d2h");
         cu(cudaEventRecord(done[s], stream), "cudaEventRecord");
     }
 

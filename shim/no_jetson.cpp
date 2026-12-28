@@ -1,4 +1,5 @@
-// Stands in for trt.cpp in builds without the "tensorrt" feature: loading an engine fails.
+// Stands in for trt.cpp and nvjpg.cpp in builds without the "jetson" feature: loading an engine and
+// opening the JPEG circuit fail.
 #include <cstddef>
 #include <cstdint>
 
@@ -19,4 +20,10 @@ size_t fbt_io_bytes(const void*, int) { return 0; }
 void* fbt_io_host(const void*, int, int) { return nullptr; }
 int fbt_submit(void*, int) { return 1; }
 int fbt_wait(void*, int) { return 1; }
+
+void* fbt_hw_new() { return nullptr; }
+void fbt_hw_free(void*) {}
+const char* fbt_hw_error() { return "this build has no JPEG circuit"; }
+int fbt_hw_decode(void*, const unsigned char*, size_t, int, int) { return -1; }
+int fbt_hw_crop(void*, const void*, void*) { return -1; }
 }

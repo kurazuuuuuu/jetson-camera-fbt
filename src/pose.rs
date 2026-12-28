@@ -6,7 +6,7 @@
 use crate::capture::Frame;
 use crate::detect::Box4;
 use crate::head::{self, Head};
-use crate::image::{crop_to_chw, crop_to_half, Crop, Norm};
+use crate::image::{Crop, Norm};
 use crate::trt::{Engine, Running, Slot};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
@@ -158,7 +158,7 @@ impl PoseNet {
     }
 
     /// Copies the person into the slot's input.
-    pub fn crop(&self, f: &Frame, b: Box4, slot: &mut Slot) -> Crop {
+    pub fn crop(&self, f: &Frame, b: Box4, slot: &mut Slot) -> Result<Crop> {
         let step = ((b[2] - b[0]) / self.w as f32).max((b[3] - b[1]) / self.h as f32) * PADDING;
         let c = Crop {
             x0: (b[0] + b[2] - step * self.w as f32) / 2.0,
@@ -167,10 +167,10 @@ impl PoseNet {
         };
         let (w, h) = (self.w, self.h);
         match self.kind {
-            Kind::Whole(_) => crop_to_chw(f, c, w, h, &NORM, self.eng.input_mut(slot)),
-            Kind::Body(_) => crop_to_half(f, c, w, h, &NORM, self.eng.input_half(slot)),
+            Kind::Whole(_) => f.crop_to_chw(c, w, h, &NORM, self.eng.input_mut(slot))?,
+            Kind::Body(_) => f.crop_to_half(c, w, h, &NORM, self.eng.input_half(slot))?,
         }
-        c
+        Ok(c)
     }
 
     /// Queues the inference; does not wait for the GPU.
@@ -262,5 +262,117 @@ mod tests {
     fn depth_is_zero_at_centre_bin() {
         assert_eq!(depth_from_bin(288.0, 576), 0.0);
         assert!((depth_from_bin(576.0, 576) - Z_RANGE).abs() < 1e-6);
+    }
+
+    /// Needs the Jetson with an idle NVDLA core 1, and FBT_JPEG, a directory with 1280x720 pictures of a
+    /// person.
+    #[test]
+    #[ignore]
+    fn circuit_gives_the_same_pose() {
+        use crate::{capture::Data, detect::Detector, hwjpeg, jpeg};
+        let (net, mut slots) =
+            PoseNet::load_dla(Path::new("models/m26_256_dla_fp16.engine"), 1, 1).unwrap();
+        let mut det =
+            Detector::load(Path::new("/mnt/nas/bench/engines/rtmdet_raw_fp16.engine")).unwrap();
+        let (hw, mut sw) = (
+            hwjpeg::Decoder::new().unwrap(),
+            jpeg::Decoder::new().unwrap(),
+        );
+        let mut slot = slots.pop();
+        let (mut off, mut score, mut base, mut shift) = (vec![], vec![], vec![], [vec![], vec![]]);
+        let dir = std::fs::read_dir(std::env::var("FBT_JPEG").unwrap()).unwrap();
+        for f in dir.flatten() {
+            let j = std::fs::read(f.path()).unwrap();
+            let frame = |data| Frame {
+                w: 1280,
+                h: 720,
+                data,
+                t: 0.0,
+                at: Instant::now(),
+                jpeg: Some(j.clone()),
+            };
+            let a = frame(Data::Pixels(sw.decode(&j, 1280, 720).unwrap()));
+            let b = frame(Data::Circuit(hw.decode(&j, 1280, 720).unwrap()));
+            // What one grey level up or down does to the CPU's own picture, to compare with.
+            let mut noisy = sw.decode(&j, 1280, 720).unwrap().to_vec();
+            let mut r = 1u32;
+            for p in &mut noisy {
+                r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = p.saturating_add_signed((r >> 24) as i8 % 2);
+            }
+            let c = frame(Data::Pixels(noisy.into()));
+            let Some(found) = det.detect(&a, 0.5).unwrap() else {
+                continue;
+            };
+            let other = det.detect(&b, 0.5).unwrap().unwrap();
+            let area = |b: Box4| (b[2] - b[0]) * (b[3] - b[1]);
+            let both = area([
+                found[0].max(other[0]),
+                found[1].max(other[1]),
+                found[2].min(other[2]),
+                found[3].min(other[3]),
+            ]);
+            let iou = both / (area(found) + area(other) - both);
+            assert!(iou > 0.85, "{found:?} {other:?}");
+            let [x, y, z] = [&a, &b, &c].map(|f| {
+                let mut s = slot.take().unwrap();
+                let c = net.crop(f, found, &mut s).unwrap();
+                let (s, _, k) = net.finish(net.submit(s, c).unwrap()).unwrap();
+                slot = Some(s);
+                k
+            });
+            for ((x, y), z) in x
+                .iter()
+                .zip(&y)
+                .zip(&z)
+                .filter(|((x, _), _)| x.score > 0.35)
+            {
+                base.push((x.u - z.u).hypot(x.v - z.v));
+                shift[0].push(y.u - x.u);
+                shift[1].push(y.v - x.v);
+                off.push((x.u - y.u).hypot(x.v - y.v));
+                score.push((x.score - y.score).abs());
+            }
+        }
+        // Otherwise the CPU would have been compared with itself.
+        assert_eq!(
+            crate::capture::FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let n = off.len();
+        off.sort_by(f32::total_cmp);
+        score.sort_by(f32::total_cmp);
+        base.sort_by(f32::total_cmp);
+        let mean = shift.each_ref().map(|s| s.iter().sum::<f32>() / n as f32);
+        let mid = shift.map(|mut s| {
+            s.sort_by(f32::total_cmp);
+            eprintln!(
+                "shift p5 {:.2} p25 {:.2} p75 {:.2} p95 {:.2} min {:.1} max {:.1}",
+                s[n / 20],
+                s[n / 4],
+                s[n * 3 / 4],
+                s[n * 19 / 20],
+                s[0],
+                s[n - 1]
+            );
+            s[n / 2]
+        });
+        eprintln!(
+            "{n} joints: apart by median {:.2}, p95 {:.2}, p99 {:.2} pixels; confidence p99 {:.3}",
+            off[n / 2],
+            off[n * 95 / 100],
+            off[n * 99 / 100],
+            score[n * 99 / 100]
+        );
+        eprintln!(
+            "mean shift {mean:.2?}, median {mid:.2?}; one grey level of noise on the CPU: median {:.2}, p95 {:.2}, p99 {:.2}",
+            base[n / 2],
+            base[n * 95 / 100],
+            base[n * 99 / 100]
+        );
+        assert!(n > 500 && mid.iter().all(|s| s.abs() < 0.5));
+        assert!([50, 95]
+            .iter()
+            .all(|p| off[n * p / 100] < 1.5 * base[n * p / 100]));
     }
 }

@@ -264,7 +264,9 @@ impl Feeder {
             }
         };
         self.last = found;
-        let crop = found.map(|(b, _)| self.net.crop(&frame, b, &mut slot));
+        let crop = found
+            .map(|(b, _)| self.net.crop(&frame, b, &mut slot))
+            .transpose()?;
         let end = Instant::now();
         self.queued = crop.map(|_| end);
         let prep = (end - self.started).saturating_sub(detect.unwrap_or_default());

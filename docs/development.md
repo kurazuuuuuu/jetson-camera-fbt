@@ -30,7 +30,7 @@ devboxに `git` を入れてあるのは、Nixの環境の中ではmacOS標準�
 
     FBT_REC=in.txt FBT_OUT=out.csv cargo test --release replay -- --ignored --nocapture
 
-作業ディレクトリに `lens.conf` が必要。身長は1.7 m、画像は1280x720に固定されている。
+作業ディレクトリに `lens.conf` が必要。身長は `fbt.conf`、体の比率は `body.conf` から読む。画像は1280x720に固定されている。
 
 ### ドライバとの通信
 

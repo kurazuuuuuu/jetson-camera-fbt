@@ -1,8 +1,17 @@
+/// Messages are not worth failing for: the usual one panics when the terminal is gone.
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod calib;
 mod capture;
 mod detect;
 mod filter;
 mod head;
+mod hwjpeg;
 mod image;
 mod jpeg;
 mod legs;
@@ -13,40 +22,24 @@ mod smooth;
 mod solve;
 mod stand;
 mod steamvr;
+mod supervise;
 mod trt;
 mod web;
 
 use anyhow::{Context, Result};
+use capture::is_live;
 use clap::Parser;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::channel;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Set by SIGINT and SIGTERM. Ending the process in the middle of an inference can leave an NVDLA
-/// core hanging, so the main loop finishes first. A second signal ends it at once.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-fn stop_on_signals() {
-    extern "C" fn stop(sig: i32) {
-        if STOP.swap(true, Relaxed) {
-            // SAFETY: both functions may be called from a signal handler.
-            unsafe {
-                signal(sig, 0);
-                raise(sig);
-            }
-        }
-    }
-    extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-        fn raise(sig: i32) -> i32;
-    }
-    for sig in [2, 15] {
-        // SAFETY: the handler only touches an atomic.
-        unsafe { signal(sig, stop as extern "C" fn(i32) as usize) };
-    }
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Jpeg {
+    Circuit,
+    Cpu,
 }
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
@@ -76,6 +69,10 @@ struct Args {
     /// NVDLA core for --pose dla
     #[arg(long, default_value_t = 0)]
     dla_core: u8,
+    /// What decodes the camera's JPEG pictures. circuit: the Jetson's own circuit and the GPU,
+    /// which spares the CPU. The CPU takes over if that fails
+    #[arg(long, value_enum, default_value = "circuit")]
+    jpeg: Jpeg,
     /// Camera mode
     #[arg(long, default_value_t = 1280)]
     width: u32,
@@ -139,18 +136,15 @@ struct Args {
     /// helps if preparing a picture takes longer than the network
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
     slots: u8,
+    /// Run without the process that watches this one and starts it again when it fails
+    #[arg(long)]
+    alone: bool,
     /// Stop after this many frames and print timings
     #[arg(long)]
     frames: Option<usize>,
 }
 
 const BODY: usize = 23;
-
-fn is_live(input: &str) -> bool {
-    ["/dev/", "csi:", "gst:"]
-        .iter()
-        .any(|p| input.starts_with(p))
-}
 
 /// Feeds frames until the end of the file; cameras are reopened after errors.
 ///
@@ -162,6 +156,7 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
         let r = capture::Capture::open(&a.input, a.width, a.height, a.fps, a.demo).and_then(
             |mut cap| {
                 cap.keep_jpeg = a.pictures.is_some();
+                cap.circuit = (a.jpeg == Jpeg::Circuit).then(capture::Circuit::new);
                 loop {
                     if !feed.wait() {
                         return Ok(false);
@@ -185,7 +180,14 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
                     .map_or("camera stream ended".into(), |e| format!("{e:#}"));
                 eprintln!("camera unavailable, retrying: {msg}");
                 web.publish(None, "{\"error\":\"camera\"}".into());
-                std::thread::sleep(Duration::from_secs(3));
+                for _ in 0..30 {
+                    if supervise::stopping() {
+                        return Ok(());
+                    }
+                    // Waiting for the camera is not hanging.
+                    supervise::alive();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     }
@@ -390,9 +392,72 @@ fn report(name: &str, v: &mut [f32]) {
     );
 }
 
+/// The threads that prepare pictures. Dropping this ends them, also after an error or a panic, so
+/// that no inference is under way when the process ends.
+struct Workers {
+    reply: Option<Sender<pipeline::Reply>>,
+    jobs: Option<Receiver<Result<pipeline::Job>>>,
+    grabber: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl Workers {
+    /// The next picture, or None at the end.
+    fn next(&self) -> Option<Result<pipeline::Job>> {
+        let jobs = self.jobs.as_ref()?;
+        while !supervise::stopping() {
+            match jobs.recv_timeout(Duration::from_millis(100)) {
+                Ok(j) => return Some(j),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        None
+    }
+
+    fn answer(&self, r: pipeline::Reply) {
+        // Fails only if the other end is gone already.
+        let _ = self.reply.as_ref().map(|t| t.send(r));
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.reply = None;
+        self.jobs = None;
+        self.grabber.take().map_or(Ok(()), |g| {
+            g.join()
+                .map_err(|_| anyhow::anyhow!("capture thread panicked"))?
+        })
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        if let Err(e) = self.finish() {
+            eprintln!("capture: {e:#}");
+        }
+    }
+}
+
 fn main() -> Result<()> {
-    trt::separate_queues();
     let a = Arc::new(Args::parse());
+    supervise::stop_on_signals();
+    if !supervise::supervised() {
+        if let Some(p) = a.pictures.as_ref().filter(|p| p.exists()) {
+            anyhow::bail!("{} exists already", p.display());
+        }
+        if watched(&a) {
+            return supervise::run();
+        }
+    }
+    track(a)
+}
+
+/// Whether this process only watches another one that does the work.
+fn watched(a: &Args) -> bool {
+    is_live(&a.input) && a.frames.is_none() && !a.alone
+}
+
+fn track(a: Arc<Args>) -> Result<()> {
+    trt::separate_queues();
     let mut settings = web::Settings {
         user_height: 1.7,
         hfov: 70.0,
@@ -412,14 +477,15 @@ fn main() -> Result<()> {
     ));
     let mut link = steamvr::Link::new(a.lan, a.rate).context("driver socket")?;
     if let Some(p) = &a.record {
-        link.record(p)?;
+        link.record(&supervise::output(p))?;
     }
     // Where the camera stood last time. It is checked against the HMD before it is relied on.
     let placement = a.config.with_file_name("camera.conf");
     let mut placed = std::fs::read_to_string(&placement).unwrap_or_default();
     let mut placed_at = Instant::now();
     link.calib.restore(calib::CamPose::parse(&placed));
-    if let Some(p) = &a.pictures {
+    let pictures = a.pictures.as_deref().map(supervise::output);
+    if let Some(p) = &pictures {
         std::fs::create_dir(p).with_context(|| format!("{}", p.display()))?;
     }
     let mut room = a.pictures_mb * 1_000_000;
@@ -431,8 +497,8 @@ fn main() -> Result<()> {
         .context("OSC socket")?;
     let mut csv = a
         .csv
-        .as_ref()
-        .map(std::fs::File::create)
+        .as_deref()
+        .map(|p| std::fs::File::create(supervise::output(p)))
         .transpose()?
         .map(std::io::BufWriter::new);
     if !a.web.is_empty() {
@@ -449,6 +515,7 @@ fn main() -> Result<()> {
         Unit::Dla => pose::PoseNet::load_dla(&a.pose_dla, a.dla_core, a.slots.into())?,
     };
     let net = Arc::new(net);
+    supervise::must_finish();
 
     // Decoding, cropping and queueing run on their own thread to overlap inference.
     let (tx, jobs) = channel();
@@ -457,6 +524,11 @@ fn main() -> Result<()> {
     let grabber = {
         let (a, shared) = (a.clone(), shared.clone());
         std::thread::spawn(move || grab(&a, feed, &shared))
+    };
+    let mut workers = Workers {
+        reply: Some(reply),
+        jobs: Some(jobs),
+        grabber: Some(grabber),
     };
 
     let mut body = Body::new(&a);
@@ -474,10 +546,11 @@ fn main() -> Result<()> {
         }
     };
 
-    stop_on_signals();
-    while !STOP.load(Relaxed) && a.frames.map_or(true, |max| n < max) {
-        let Ok(job) = jobs.recv() else { break };
+    while a.frames.map_or(true, |max| n < max) {
+        let Some(job) = workers.next() else { break };
         let job = job?;
+        // Submitted, not finished: a hang in the first inference counts as one from here on.
+        supervise::alive();
         let mut answer = job.reply();
         let frame = job.frame;
         if n == 0 {
@@ -534,9 +607,10 @@ fn main() -> Result<()> {
                 k = kpts;
             }
         }
+        supervise::worked();
         if !k.is_empty() {
             link.record_frame(arrived, last_t, &k);
-            if let (Some(dir), Some(j)) = (&a.pictures, &frame.jpeg) {
+            if let (Some(dir), Some(j)) = (&pictures, &frame.jpeg) {
                 if room >= j.len() {
                     room -= j.len();
                     if let Err(e) = std::fs::write(dir.join(format!("{last_t:.4}.jpg")), j) {
@@ -581,7 +655,7 @@ fn main() -> Result<()> {
         }
         // Lets the capture thread start on the next picture.
         answer.bbox = body.bbox;
-        let _ = reply.send(answer);
+        workers.answer(answer);
         let in_cam = joints.unwrap_or_default();
         if let Some(c) = place {
             let f = c.to_world();
@@ -641,11 +715,7 @@ fn main() -> Result<()> {
         shared.publish(Some(frame), state);
     }
     let secs = start.elapsed().as_secs_f32();
-    // Stops the capture thread if it is still running.
-    drop((reply, jobs));
-    grabber
-        .join()
-        .map_err(|_| anyhow::anyhow!("capture thread panicked"))??;
+    workers.finish()?;
     eprintln!(
         "{n} frames in {secs:.1} s = {:.1} fps, {lost} without a pose",
         n as f32 / secs
@@ -664,6 +734,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_cameras_are_watched() {
+        let w = |a: &[&str]| watched(&Args::parse_from([&["fbt"], a].concat()));
+        assert!(w(&[]) && w(&["-i", "/dev/video1", "--lan"]) && w(&["-i", "csi:0"]));
+        assert!(!w(&["--alone"]) && !w(&["--frames", "9"]));
+        assert!(!w(&["-i", "a.mp4"]) && !w(&["-i", "/dev/shm/a.mp4"]));
+    }
 
     /// Runs a `--record` file through calibration and solver without camera, GPU or SteamVR:
     /// FBT_REC=in.txt FBT_OUT=out.csv cargo test --release replay -- --ignored --nocapture

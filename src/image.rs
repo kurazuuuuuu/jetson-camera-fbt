@@ -1,5 +1,7 @@
 //! Crop + resize + normalise into the network input.
-use crate::capture::Frame;
+
+/// Tightly packed BGRx, width and height.
+pub type Picture<'a> = (&'a [u8], usize, usize);
 
 /// Source region mapped onto the network input: src = origin + dst * step.
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +67,7 @@ fn halves(v: [f32; 4]) -> [u16; 4] {
 }
 
 /// Bilinear sampling; pixels outside the frame become `pad`.
-pub fn crop_to_chw(f: &Frame, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [f32]) {
+pub fn crop_to_chw(f: Picture, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [f32]) {
     assert_eq!(out.len(), 3 * w * h);
     let (r, rest) = out.split_at_mut(w * h);
     let (g, b) = rest.split_at_mut(w * h);
@@ -78,14 +80,14 @@ pub fn crop_to_chw(f: &Frame, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [
 }
 
 /// The same for engines with half inputs.
-pub fn crop_to_half(f: &Frame, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [[u16; 16]]) {
+pub fn crop_to_half(f: Picture, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [[u16; 16]]) {
     assert_eq!(out.len(), w * h);
     crop(f, c, w, h, n, |size| out.chunks_mut(size).map(Interleaved));
 }
 
 /// `bands` splits the output into parts of the given number of pixels.
 fn crop<P: Put, I: Iterator<Item = P>>(
-    f: &Frame,
+    f: Picture,
     c: Crop,
     w: usize,
     h: usize,
@@ -120,7 +122,7 @@ const THREADS: usize = 4;
 /// Rows of the output starting at `y0`.
 #[allow(clippy::too_many_arguments)]
 fn band<P: Put>(
-    f: &Frame,
+    f: Picture,
     c: Crop,
     w: usize,
     y0: usize,
@@ -130,21 +132,22 @@ fn band<P: Put>(
     pad: [f32; 3],
     mut out: P,
 ) {
+    let (data, fw, fh) = f;
     for y in 0..out.len() / w {
         let sy = c.y0 + (y0 + y) as f32 * c.step;
         let iy = sy.floor() as isize;
         let fy = sy - sy.floor();
         let at = y * w;
-        if iy < 0 || iy + 1 >= f.h as isize {
+        if iy < 0 || iy + 1 >= fh as isize {
             for x in 0..w {
                 out.put(at + x, pad);
             }
             continue;
         }
-        let r0 = &f.data[iy as usize * f.w * 4..][..f.w * 4];
-        let r1 = &f.data[(iy as usize + 1) * f.w * 4..][..f.w * 4];
+        let r0 = &data[iy as usize * fw * 4..][..fw * 4];
+        let r1 = &data[(iy as usize + 1) * fw * 4..][..fw * 4];
         for (x, &(ix, fx)) in xs.iter().enumerate() {
-            if ix < 0 || ix + 1 >= f.w as isize {
+            if ix < 0 || ix + 1 >= fw as isize {
                 out.put(at + x, pad);
                 continue;
             }
@@ -176,17 +179,8 @@ mod tests {
     #[test]
     fn both_layouts_hold_the_same_picture() {
         let (w, h) = (48, 64);
-        let f = Frame {
-            w: 40,
-            h: 50,
-            data: (0..40 * 50 * 4)
-                .map(|i| (i * 7 % 251) as u8)
-                .collect::<Vec<_>>()
-                .into(),
-            t: 0.0,
-            jpeg: None,
-            at: std::time::Instant::now(),
-        };
+        let data: Vec<_> = (0..40 * 50 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let f = (&data[..], 40, 50);
         // Reaches beyond the picture on every side.
         let c = Crop {
             x0: -3.3,
@@ -200,8 +194,8 @@ mod tests {
             pad: 0.0,
         };
         let (mut a, mut b) = (vec![0.0; 3 * w * h], vec![[0; 16]; w * h]);
-        crop_to_chw(&f, c, w, h, &n, &mut a);
-        crop_to_half(&f, c, w, h, &n, &mut b);
+        crop_to_chw(f, c, w, h, &n, &mut a);
+        crop_to_half(f, c, w, h, &n, &mut b);
         for (i, p) in b.iter().enumerate() {
             let v = [a[i], a[w * h + i], a[2 * w * h + i], 0.0];
             assert_eq!(p[..4], halves(v));

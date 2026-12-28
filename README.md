@@ -10,6 +10,8 @@ Jetson側 (初回は [docs/setup.md](docs/setup.md) の手順でビルドする)
     ./run.sh                              # /dev/video0、GPU、USB接続のみ
     ./run.sh -i 動画.mp4 --demo           # 録画をループ再生
 
+カメラを使う時は、止まったり落ちたりすると自動で起動し直す。終わる時はCtrl-Cを1回押して待つ。
+
 `--lan` はUSB以外からのWeb/ドライバ接続も許可する。**同じネットワークにカメラ映像が公開される**。
 
 PC側:

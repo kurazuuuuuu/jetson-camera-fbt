@@ -12,7 +12,7 @@ Jetson側のプログラム、開発環境、CI、コンテナはarm64だけを�
 
 - git hookを有効にする (`core.hooksPath` を `.githooks` に)
 - **Jetson以外**: `devbox.json` のツールを使えるようにする (Rust、GStreamer、libjpeg-turbo、Python、shellcheck、git)。版は `devbox.lock` で固定される
-- **Jetson**: `/mnt/nas/toolchain/env.sh` を読む。devboxは使わない。CUDAとTensorRTはシステムのライブラリを前提にしていて、Nixのものと混ぜられないため
+- **Jetson**: JetPackが入れたCUDAとTensorRTを使う。`/mnt/nas/toolchain/env.sh` があれば読む。devboxは呼び出さない
 
 direnvを使わない時は `devbox shell` で入り、`git config core.hooksPath .githooks` を一度実行する。
 
@@ -36,7 +36,7 @@ CUDAとTensorRTはfeature `tensorrt` (既定で有効) に分けてある。Jets
 
     FBT_REC=in.txt FBT_OUT=out.csv cargo test --release replay -- --ignored --nocapture
 
-作業ディレクトリに `lens.conf` が必要。身長は1.7 m、画像は1280x720に固定されている。
+作業ディレクトリに `lens.conf` が必要。身長は `fbt.conf`、体の比率は `body.conf` から読む。画像は1280x720に固定されている。
 
 ### ドライバとの通信
 

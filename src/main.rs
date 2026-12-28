@@ -1,9 +1,8 @@
-/// Messages are not worth failing for: the usual one panics when the terminal is gone.
+/// Also tells the recording, if there is one.
 macro_rules! eprintln {
-    ($($t:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($t)*);
-    }};
+    ($($t:tt)*) => {
+        crate::record::say(format!($($t)*))
+    };
 }
 
 mod calib;
@@ -16,22 +15,29 @@ mod image;
 mod jpeg;
 mod legs;
 mod osc;
+mod pictures;
 mod pipeline;
 mod pose;
+mod record;
+mod replay;
+mod session;
 mod shape;
 mod smooth;
 mod solve;
 mod stand;
 mod steamvr;
 mod supervise;
+#[cfg(test)]
+mod testrun;
+mod tracking;
 mod trt;
 mod web;
 
 use anyhow::{Context, Result};
 use capture::is_live;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -49,9 +55,18 @@ enum Unit {
     Dla,
 }
 
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Run a recording through the solver of this program, without camera, network or SteamVR
+    Replay(replay::Args),
+}
+
 /// Single-camera full-body tracking for SteamVR on TensorRT.
 #[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Video file, /dev/videoN, csi:N, or gst:<pipeline ending in system-memory video>
     #[arg(short, long, default_value = "/dev/video0")]
     input: String,
@@ -106,33 +121,19 @@ struct Args {
     /// Also send VRChat OSC trackers to this address, e.g. 192.168.1.50:9000
     #[arg(long)]
     osc: Option<String>,
-    /// Keypoint confidence threshold
-    #[arg(long, default_value_t = 0.35)]
-    thr: f32,
-    /// Smoothing: lower is steadier but laggier
-    #[arg(long, default_value_t = 3.0)]
-    min_cutoff: f32,
-    /// Smoothing: higher follows fast motion more closely
-    #[arg(long, default_value_t = 1.5)]
-    beta: f32,
-    /// Smoothing of depth, which is several times noisier than the image position
-    #[arg(long, default_value_t = 0.7)]
-    depth_cutoff: f32,
-    #[arg(long, default_value_t = 0.3)]
-    depth_beta: f32,
-    /// Record keypoints and HMD positions with their arrival times, for offline analysis
-    #[arg(long)]
-    record: Option<PathBuf>,
-    /// With --record: also keep the pictures with a person in them in this new directory, named
-    /// by the camera time in the recording
+    #[command(flatten)]
+    tuning: tracking::Tuning,
+    /// Record everything that decides what the trackers do, for `fbt replay`, to a new folder in
+    /// recordings/ next to the settings. It is named after the time, and the memo if there is one
+    #[arg(long, value_name = "MEMO", value_parser = session::memo)]
+    record: Option<Option<String>>,
+    /// With --record: also keep the pictures with a person in them, as
+    /// /dev/shm/fbt/<name of the recording>/<frame>.jpg. Only for cameras that send JPEG
     #[arg(long, requires = "record")]
-    pictures: Option<PathBuf>,
-    /// Stop keeping pictures after this many megabytes
+    pictures: bool,
+    /// Megabytes that all pictures in /dev/shm/fbt together may take
     #[arg(long, default_value_t = 1000)]
     pictures_mb: usize,
-    /// Write per-frame joints as CSV
-    #[arg(long)]
-    csv: Option<PathBuf>,
     /// Pictures under way at once: 2 keeps the network busy, 1 crops with the previous pose, 3
     /// helps if preparing a picture takes longer than the network
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
@@ -145,8 +146,6 @@ struct Args {
     frames: Option<usize>,
 }
 
-const BODY: usize = 23;
-
 /// Feeds frames until the end of the file; cameras are reopened after errors.
 ///
 /// The feeder says when to take a frame, so the tracker always gets the newest one instead of
@@ -156,7 +155,7 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
     loop {
         let r = capture::Capture::open(&a.input, a.width, a.height, a.fps, a.demo).and_then(
             |mut cap| {
-                cap.keep_jpeg = a.pictures.is_some();
+                cap.keep_jpeg = a.pictures;
                 cap.circuit = (a.jpeg == Jpeg::Circuit).then(capture::Circuit::new);
                 loop {
                     if !feed.wait() {
@@ -194,165 +193,25 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
     }
 }
 
-/// Per-person tracking state, cleared whenever the person is lost.
-struct Body {
-    bbox: Option<detect::Box4>,
-    root: Option<f32>,
-    /// Takes over once the HMD's place is known; the rest is for use without an HMD.
-    legs: legs::Solver,
-    /// Last known place of the HMD and its age, to bridge short gaps.
-    anchor: Option<(legs::Anchor, f32)>,
-    dist: filter::OneEuro,
-    /// Camera space x, y, z.
-    joints: Vec<[filter::OneEuro; 3]>,
-    gates: [filter::Gate; BODY],
-    /// Joints in use; they are dropped at a lower confidence than they are picked up.
-    on: [bool; BODY],
-}
-
-impl Body {
-    fn new(a: &Args, shape: shape::Shape) -> Self {
-        Self {
-            bbox: None,
-            root: None,
-            legs: legs::Solver::new(shape),
-            anchor: None,
-            dist: filter::OneEuro::new(0.5, 0.1),
-            joints: {
-                let side = filter::OneEuro::new(a.min_cutoff, a.beta);
-                let depth = filter::OneEuro::new(a.depth_cutoff, a.depth_beta);
-                vec![[side, side, depth]; BODY]
-            },
-            gates: [filter::Gate::default(); BODY],
-            on: [false; BODY],
-        }
-    }
-
-    /// Where hips, chest and feet point, in the space `f` maps camera space to.
-    fn facing(&self, f: impl Fn(solve::V3) -> solve::V3) -> Option<[solve::V3; 4]> {
-        let o = f([0.0; 3]);
-        self.anchor?;
-        Some(self.legs.facing().map(|v| solve::sub(f(v), o)))
-    }
-
-    /// Camera-space joints, or None if the pose is unusable. Corrects the depths in `k`.
-    fn solve(
-        &mut self,
-        k: &mut [pose::Keypoint],
-        cam: &solve::Camera,
-        height: f32,
-        anchor: Option<legs::Anchor>,
-        thr: f32,
-        dt: f32,
-    ) -> Option<Vec<Option<solve::V3>>> {
-        // Without hips there is no root to hang the body on, only guesses.
-        if k[11].score.max(k[12].score) <= thr {
-            return None;
-        }
-        self.anchor = match (anchor, self.anchor) {
-            (Some(a), _) => Some((a, 0.0)),
-            (None, Some((a, age))) if age < 0.5 => Some((a, age + dt)),
-            _ => None,
-        };
-        if let Some((a, _)) = &self.anchor {
-            let rays = std::array::from_fn(|i| {
-                let [x, y] = cam.ray(&k[i]);
-                [x, y, k[i].score]
-            });
-            return Some(self.legs.step(&rays, a, height, cam.f, dt).to_vec());
-        }
-        // Fastest credible joint motion (m/s) and normal detector noise (m), as pixels.
-        let px = cam.f / self.root.unwrap_or(2.5);
-        for (g, k) in self.gates.iter_mut().zip(k.iter_mut()) {
-            [k.u, k.v, k.z] = g.update([k.u, k.v, k.z], dt, 8.0 * px, 0.04 * px);
-        }
-        let start = solve::root_distance(k, cam, height, thr)?;
-        let root = solve::fit_depth(k, cam, height, thr, start, self.root);
-        self.root = Some(root);
-        let root = self.dist.update(root, dt, 1.0);
-        Some(
-            self.joints
-                .iter_mut()
-                .zip(self.on.iter_mut())
-                .zip(k.iter())
-                .map(|((f, on), k)| {
-                    *on = k.score > if *on { thr * 0.7 } else { thr };
-                    if !*on {
-                        f.iter_mut().for_each(|f| f.reset());
-                        return None;
-                    }
-                    let trust = ((k.score - 0.3) / 0.4).clamp(0.3, 1.0);
-                    // Smooth depth first: it scales the sideways position too.
-                    let z = f[2].update(root + k.z, dt, trust);
-                    let p = cam.lift(k, z - k.z);
-                    let p = [
-                        f[0].update(p[0], dt, trust),
-                        f[1].update(p[1], dt, trust),
-                        p[2],
-                    ];
-                    Some(p)
-                })
-                .collect(),
-        )
-    }
-}
-
-/// Whether the eyes are inside the `w` x `h` picture. Outside of it the network guesses their
-/// place, with high confidence.
-fn eyes_seen(k: &[pose::Keypoint], (w, h): (usize, usize)) -> bool {
-    let m = 0.03 * h as f32;
-    k.len() > 2
-        && k[1..3].iter().all(|k| {
-            k.score > 0.5 && k.u > m && k.v > m && k.u < w as f32 - m && k.v < h as f32 - m
-        })
-}
-
-/// Direction of the middle of the eyes. A headset hides them, but the network still places
-/// them well. `seen` holds the original pixels, `ideal` the undistorted ones.
-fn eyes(
-    seen: &[pose::Keypoint],
-    ideal: &[pose::Keypoint],
-    cam: &solve::Camera,
-    size: (usize, usize),
-) -> Option<[f32; 2]> {
-    let (l, r) = (cam.ray(&ideal[1]), cam.ray(&ideal[2]));
-    eyes_seen(seen, size).then_some([(l[0] + r[0]) / 2.0, (l[1] + r[1]) / 2.0])
-}
-
-/// What the HMD tells about a frame that arrived at `at`.
-fn anchor(
-    calib: &calib::Calib,
-    place: Option<calib::CamPose>,
-    at: Instant,
-    stature: f32,
-) -> Option<legs::Anchor> {
-    let (c, hmd) = (place?, calib.head(at)?);
-    (hmd[2] > 0.3).then(|| legs::Anchor {
-        hmd,
-        face: calib.facing(at),
-        hands: calib.hands(at),
-        up: c.up(),
-        height: c.height(stature),
-    })
-}
-
 fn state_json(
     frame: (usize, usize),
     fps: f32,
     ms: f32,
     age: f32,
     link: &steamvr::Link,
+    tracking: &tracking::Tracking,
     k: &[pose::Keypoint],
     joints: &[Option<solve::V3>],
 ) -> String {
     let mut o = String::with_capacity(6000);
-    let al = link.calib.current;
+    let calib = &tracking.calib;
+    let al = calib.current;
     let _ = write!(
         o,
         "{{\"w\":{},\"h\":{},\"fps\":{fps:.1},\"ms\":{ms:.1},\"driver\":{},\"driver_version\":\"{}\",\"hmd\":{},\"aligned\":{},\"progress\":{:.2},\"residual_mm\":{:.0},\"lag_ms\":{},\"hmd_gap_ms\":{},\"eyes\":{},\"k\":[",
-        frame.0, frame.1, link.connected(), link.driver_version(), link.hmd_tracked(), al.is_some() && !link.calib.collecting(), link.calib.progress(),
+        frame.0, frame.1, link.connected(), link.driver_version(), tracking.hmd_tracked(Instant::now()), al.is_some() && !calib.collecting(), calib.progress(),
         al.map_or(0.0, |a| a.sigma * 1e3), al.map_or(0, |a| a.lag.as_millis()),
-        link.hmd_gap().as_millis(), eyes_seen(k, frame),
+        link.hmd_gap().as_millis(), tracking::eyes_seen(k, frame),
     );
     for (i, p) in k.iter().enumerate() {
         let _ = write!(
@@ -439,17 +298,53 @@ impl Drop for Workers {
 }
 
 fn main() -> Result<()> {
-    let a = Arc::new(Args::parse());
-    supervise::stop_on_signals();
-    if !supervise::supervised() {
-        if let Some(p) = a.pictures.as_ref().filter(|p| p.exists()) {
-            anyhow::bail!("{} exists already", p.display());
-        }
-        if watched(&a) {
-            return supervise::run();
-        }
+    let mut a = Args::parse();
+    if let Some(Command::Replay(r)) = a.command.take() {
+        return replay::run(&r);
     }
-    track(a)
+    supervise::stop_on_signals();
+    let first = !supervise::supervised();
+    let place = Path::new(pictures::PLACE);
+    match pictures::left(place).filter(|_| first) {
+        Some(l) if a.pictures => anyhow::bail!("{l}"),
+        Some(l) => eprintln!("{l}"),
+        None => {}
+    }
+    // There were none at the start, so whatever is there at the end is from this run.
+    let tell = first && a.pictures;
+    let kept = || {
+        if let Some(l) = pictures::left(place).filter(|_| tell) {
+            eprintln!("{l}");
+        }
+    };
+    if first && watched(&a) {
+        let name = || a.record.as_ref().map(new_name);
+        let r = supervise::run(name, |n| recordings(&a).join(n).is_dir());
+        kept();
+        return r;
+    }
+    let disk = record::Disk::start();
+    // Also after a panic, the last frames before it must reach the disk.
+    let run = std::panic::AssertUnwindSafe(|| track(Arc::new(a), &disk));
+    let r = std::panic::catch_unwind(run);
+    disk.finish(&match &r {
+        Ok(Ok(why)) => why.to_string(),
+        Ok(Err(e)) => format!("error: {e:#}"),
+        Err(_) => "panic".into(),
+    });
+    kept();
+    match r {
+        Ok(r) => r.map(drop),
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+fn recordings(a: &Args) -> PathBuf {
+    a.config.with_file_name("recordings")
+}
+
+fn new_name(memo: &Option<String>) -> String {
+    session::name(memo.as_deref().unwrap_or_default())
 }
 
 /// Whether this process only watches another one that does the work.
@@ -468,55 +363,107 @@ fn shape(a: &Args) -> Result<shape::Shape> {
 }
 
 fn settings(a: &Args) -> web::Settings {
-    let mut s = web::Settings {
-        user_height: 1.7,
-        hfov: 70.0,
-        cam_height: 1.0,
-        cam_pitch: 0.0,
-        elbows: 0.0,
-    };
+    let mut s = web::Settings::default();
     if let Ok(t) = std::fs::read_to_string(&a.config) {
         s.apply(&t);
     }
     s
 }
 
-fn track(a: Arc<Args>) -> Result<()> {
+/// What a recording should know about where it comes from.
+fn about(a: &Args, memo: &str, previous: Option<String>, reason: Option<String>) -> About {
+    let net = match a.pose {
+        Unit::Gpu => &a.pose_gpu,
+        Unit::Dla => &a.pose_dla,
+    };
+    let mut out = vec![
+        ("memo", memo.to_string()),
+        ("previous", previous.unwrap_or_default()),
+        ("restart_reason", reason.unwrap_or_default()),
+    ];
+    out.extend(session::PROGRAM.map(|(k, v)| (k, v.to_string())));
+    for (keys, p) in [
+        (["network", "network_bytes", "network_date"], net),
+        (["detector", "detector_bytes", "detector_date"], &a.det),
+    ] {
+        let file = std::fs::metadata(p).ok();
+        let date = file.as_ref().and_then(|m| m.modified().ok());
+        let values = [
+            p.file_name().unwrap_or_default().to_string_lossy().into(),
+            file.map_or(String::new(), |m| m.len().to_string()),
+            date.map_or(String::new(), session::date),
+        ];
+        out.extend(keys.into_iter().zip(values));
+    }
+    let fps = a.fps.map_or(String::new(), |f| format!("@{f}"));
+    out.push(("input", a.input.clone()));
+    out.push(("mode", format!("{}x{}{fps}", a.width, a.height)));
+    // How long a picture takes depends on these.
+    out.push(("slots", a.slots.to_string()));
+    let jpeg = a.jpeg.to_possible_value();
+    out.push(("jpeg", jpeg.map_or(String::new(), |v| v.get_name().into())));
+    out.push(("rate", a.rate.to_string()));
+    out
+}
+
+type About = Vec<(&'static str, String)>;
+
+/// Tracks until the input ends or somebody stops it; returns why.
+fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
+    let started = Instant::now();
     trt::separate_queues();
-    let shape = shape(&a)?;
+    if a.record.is_some() {
+        record::listen(disk);
+    }
     let shared = Arc::new(web::Shared::new(
         settings(&a),
         a.config.clone(),
         a.driver_zip.clone(),
         a.calibrator.clone(),
         a.lan,
+        disk.clone(),
     ));
     let mut link = steamvr::Link::new(a.lan, a.rate).context("driver socket")?;
-    if let Some(p) = &a.record {
-        link.record(&supervise::output(p))?;
-    }
-    // Where the camera stood last time. It is checked against the HMD before it is relied on.
     let placement = a.config.with_file_name("camera.conf");
     let mut placed = std::fs::read_to_string(&placement).unwrap_or_default();
     let mut placed_at = Instant::now();
-    link.calib.restore(calib::CamPose::parse(&placed));
-    let pictures = a.pictures.as_deref().map(supervise::output);
-    if let Some(p) = &pictures {
-        std::fs::create_dir(p).with_context(|| format!("{}", p.display()))?;
+    let setup = tracking::Setup {
+        tuning: a.tuning,
+        shape: shape(&a)?,
+        camera: calib::CamPose::parse(&placed),
+    };
+    let mut tracking = tracking::Tracking::new(setup);
+    let (mut recorder, mut pictures) = (None, None);
+    if let Some(memo) = &a.record {
+        let [name, previous, reason] = supervise::recording();
+        let name = name.unwrap_or_else(|| new_name(memo));
+        let dir = recordings(&a).join(&name);
+        let about = about(&a, memo.as_deref().unwrap_or_default(), previous, reason);
+        let start = session::Start {
+            setup,
+            settings: *shared.settings.lock().unwrap(),
+            lens: *shared.lens.lock().unwrap(),
+        };
+        let depth = a.pose == Unit::Gpu;
+        recorder = Some(record::Recorder::new(
+            disk.clone(),
+            dir,
+            about,
+            start,
+            depth,
+            started,
+        ));
+        if a.pictures {
+            let (place, max) = (Path::new(pictures::PLACE), a.pictures_mb * 1_000_000);
+            pictures = Some(pictures::Pictures::new(place, &name, max));
+        }
     }
-    let mut room = a.pictures_mb * 1_000_000;
     let osc = a
         .osc
         .as_deref()
         .map(osc::Sender::new)
         .transpose()
         .context("OSC socket")?;
-    let mut csv = a
-        .csv
-        .as_deref()
-        .map(|p| std::fs::File::create(supervise::output(p)))
-        .transpose()?
-        .map(std::io::BufWriter::new);
     if !a.web.is_empty() {
         web::spawn(&a.web, shared.clone())?;
         eprintln!(
@@ -547,12 +494,10 @@ fn track(a: Arc<Args>) -> Result<()> {
         grabber: Some(grabber),
     };
 
-    let mut body = Body::new(&a, shape);
-    let mut stand = stand::Stand::new(shape);
     let (mut t_det, mut t_pose, mut t_decode, mut t_post) = (vec![], vec![], vec![], vec![]);
     let (mut t_prep, mut t_queue, mut t_idle, mut t_age) = (vec![], vec![], vec![], vec![]);
     let mut gpu_free: Option<Instant> = None;
-    let (mut n, mut lost, mut last_t, mut fps) = (0usize, 0usize, 0.0f64, 0.0f32);
+    let (mut n, mut lost, mut fps) = (0usize, 0usize, 0.0f32);
     let mut start = Instant::now();
     let mut last = Instant::now();
     let ms = |t: Instant| t.elapsed().as_secs_f32() * 1e3;
@@ -573,41 +518,23 @@ fn track(a: Arc<Args>) -> Result<()> {
             start = Instant::now();
         }
         n += 1;
-        let dt = (frame.t - last_t) as f32;
-        last_t = frame.t;
         let arrived = frame.at;
-        link.poll();
-        if shared.realign.swap(false, Relaxed) {
-            link.calib.recollect();
-        }
+        let packets = link.poll();
 
         log(&mut t_prep, job.prep.as_secs_f32() * 1e3);
         if let Some(d) = job.detect {
             log(&mut t_det, d.as_secs_f32() * 1e3);
         }
         let mut k = vec![];
-        let mut joints = None;
-        let place = link.calib.step(dt.clamp(0.0, 0.2));
-        if placed_at.elapsed() > Duration::from_secs(10) {
-            placed_at = Instant::now();
-            if let Some(c) = link.calib.proven().map(|c| c.to_text()) {
-                if c != placed {
-                    if let Err(e) = std::fs::write(&placement, &c) {
-                        eprintln!("saving {}: {e}", placement.display());
-                    }
-                    placed = c;
-                }
-            }
-        }
-        let s = *shared.settings.lock().unwrap();
+        let (mut given, mut ready) = (None, Instant::now());
         match job.work {
             pipeline::Work::Nobody(slot) => {
-                body.bbox = None;
                 gpu_free = None;
                 answer.slot = Some(slot);
             }
             pipeline::Work::Pose(p) => {
                 let submitted = p.submitted;
+                given = Some((p.crop, submitted));
                 log(&mut t_queue, p.queueing.as_secs_f32() * 1e3);
                 let (slot, done, kpts) = net.finish(p)?;
                 log(&mut t_decode, ms(done));
@@ -620,99 +547,62 @@ fn track(a: Arc<Args>) -> Result<()> {
                 gpu_free = Some(done);
                 answer.slot = Some(slot);
                 answer.gpu = Some((done, done - began));
-                k = kpts;
+                (k, ready) = (kpts, done);
             }
         }
         supervise::worked();
+        let s = *shared.settings.lock().unwrap();
+        let input = tracking::Input {
+            at: arrived,
+            camera_t: frame.t,
+            ready,
+            size: (frame.w, frame.h),
+            keypoints: &k,
+            packets: &packets,
+            realign: shared.realign.swap(false, Relaxed),
+            settings: s,
+            lens: *shared.lens.lock().unwrap(),
+        };
+        let t = Instant::now();
+        let out = tracking.step(&input);
         if !k.is_empty() {
-            link.record_frame(arrived, last_t, &k);
-            if let (Some(dir), Some(j)) = (&pictures, &frame.jpeg) {
-                if room >= j.len() {
-                    room -= j.len();
-                    if let Err(e) = std::fs::write(dir.join(format!("{last_t:.4}.jpg")), j) {
-                        eprintln!("keeping pictures stopped: {e}");
-                        room = 0;
-                    }
-                } else if room > 0 {
-                    eprintln!("keeping pictures stopped: limit reached");
-                    room = 0;
-                }
-            }
-            let t = Instant::now();
-            body.bbox = pose::body_box(&k, a.thr);
-            let lens = shared
-                .lens
-                .lock()
-                .unwrap()
-                .filter(|l| l.fits(frame.w, frame.h));
-            let cam = match &lens {
-                Some(l) => solve::Camera::from_lens(frame.w, frame.h, l),
-                None => solve::Camera::from_hfov(frame.w, frame.h, s.hfov),
-            };
-            // The overlay needs the original pixels, the solver the undistorted ones.
-            let mut ideal = k.clone();
-            if let Some(l) = &lens {
-                cam.rectify(&mut ideal, l, frame.w);
-            }
-            if link.hmd_tracked() {
-                if let Some(ray) = eyes(&k, &ideal, &cam, (frame.w, frame.h)) {
-                    link.calib.push_head(arrived, ray);
-                }
-            }
-            let anchor = anchor(&link.calib, place, arrived, s.user_height);
-            joints = body
-                .bbox
-                .and_then(|_| body.solve(&mut ideal, &cam, s.user_height, anchor, a.thr, dt));
             log(&mut t_post, ms(t));
         }
-        if joints.is_none() {
+        if out.joints.is_empty() {
             lost += 1;
-            body = Body::new(&a, shape);
         }
         // Lets the capture thread start on the next picture.
-        answer.bbox = body.bbox;
+        answer.bbox = out.bbox;
         workers.answer(answer);
-        let in_cam = joints.unwrap_or_default();
-        if let Some(c) = place {
-            let f = c.to_world();
-            let mut world: Vec<_> = in_cam.iter().map(|p| p.map(&f)).collect();
-            let mut facing = (!world.is_empty()).then(|| body.facing(&f)).flatten();
-            let floor = f([0.0; 3])[1] - c.height(s.user_height);
-            let seen = link.calib.devices(arrived, floor);
-            stand.step(seen, s.user_height, dt, &mut world, &mut facing);
-            if world.is_empty() {
-                world.resize(23, None);
-            }
-            let mut out = osc::trackers(&world, facing);
-            out.retain(|t| s.elbows > 0.5 || !matches!(t.id, "7" | "8"));
-            link.send(&out);
+        let sent = Instant::now();
+        if out.place.is_some() {
+            link.send(sent, &out.trackers.poses);
         }
-        // The preview stands on the floor in front of the camera, with or without an HMD.
-        let (high, pitch) = place.map_or((s.cam_height, s.cam_pitch), |c| {
-            (c.height(s.user_height), c.pitch())
-        });
-        if let Some(c) = link.calib.current {
+        if let Some(r) = &mut recorder {
+            r.frame(&input, given, &out, sent);
+        }
+        if let (Some(p), Some(j), false) = (&mut pictures, &frame.jpeg, k.is_empty()) {
+            if disk.recording() {
+                p.keep(n - 1, j);
+            }
+        }
+        if placed_at.elapsed() > Duration::from_secs(10) {
+            placed_at = Instant::now();
+            if let Some(c) = tracking.calib.proven().map(|c| c.to_text()) {
+                if c != placed {
+                    disk.save(&placement, c.clone());
+                    placed = c;
+                }
+            }
+        }
+        if let Some(c) = tracking.calib.current {
             shared.store_camera(c.height(s.user_height), c.pitch());
         }
-        let joints: Vec<_> = in_cam
-            .iter()
-            .map(|p| p.map(|p| solve::to_room(p, high, pitch.to_radians())))
-            .collect();
-        let elbows = s.elbows > 0.5;
-        if let (Some(s), false) = (&osc, joints.is_empty()) {
-            let room = |p| solve::to_room(p, high, pitch.to_radians());
-            let mut out = osc::trackers(&joints, body.facing(room));
-            out.retain(|t| elbows || !matches!(t.id, "7" | "8"));
-            s.send(&out);
-        }
-        if let Some(o) = &mut csv {
-            use std::io::Write;
-            write!(o, "{},{last_t:.4}", n - 1)?;
-            for i in 0..BODY {
-                let p = joints.get(i).copied().flatten().unwrap_or([f32::NAN; 3]);
-                write!(o, ",{:.4},{:.4},{:.4}", p[0], p[1], p[2])?;
-            }
-            writeln!(o)?;
+        let room = tracking::to_preview(out.place, &s);
+        let joints: Vec<_> = out.joints.iter().map(|p| p.map(&room)).collect();
+        if let (Some(o), false) = (&osc, joints.is_empty()) {
+            let facing = out.facing.map(|v| tracking::turned(v, &room));
+            o.send(&tracking::trackers(&joints, facing, &s));
         }
         let age = ms(arrived);
         log(&mut t_age, age);
@@ -725,6 +615,7 @@ fn track(a: Arc<Args>) -> Result<()> {
             t_pose.last().copied().unwrap_or(0.0),
             age,
             &link,
+            &tracking,
             &k,
             &joints,
         );
@@ -744,7 +635,13 @@ fn track(a: Arc<Args>) -> Result<()> {
     report("decode", &mut t_decode);
     report("post", &mut t_post);
     report("age", &mut t_age);
-    Ok(())
+    Ok(if supervise::stopping() {
+        "asked to stop"
+    } else if a.frames.is_some_and(|max| n >= max) {
+        "enough frames"
+    } else {
+        "end of the input"
+    })
 }
 
 #[cfg(test)]
@@ -757,100 +654,5 @@ mod tests {
         assert!(w(&[]) && w(&["-i", "/dev/video1", "--lan"]) && w(&["-i", "csi:0"]));
         assert!(!w(&["--alone"]) && !w(&["--frames", "9"]));
         assert!(!w(&["-i", "a.mp4"]) && !w(&["-i", "/dev/shm/a.mp4"]));
-    }
-
-    /// Runs a `--record` file through calibration and solver without camera, GPU or SteamVR:
-    /// FBT_REC=in.txt FBT_OUT=out.csv cargo test --release replay -- --ignored --nocapture
-    /// Writes time, then x y z of 23 joints and the directions of hips, chest and feet in SteamVR raw space (Unity axes).
-    #[test]
-    #[ignore]
-    fn replay() {
-        use std::io::Write;
-        let text = std::fs::read_to_string(std::env::var("FBT_REC").unwrap()).unwrap();
-        let mut out = std::io::BufWriter::new(
-            std::fs::File::create(std::env::var("FBT_OUT").unwrap()).unwrap(),
-        );
-        let a = Args::parse_from(["fbt"]);
-        let lens = solve::Lens::parse(&std::fs::read_to_string("lens.conf").unwrap()).unwrap();
-        let cam = solve::Camera::from_lens(1280, 720, &lens);
-        let height = settings(&a).user_height;
-        let (mut calib, mut body) = (calib::Calib::new(), Body::new(&a, shape(&a).unwrap()));
-        let t0 = Instant::now() + Duration::from_secs(1);
-        let mut last = 0.0;
-        let mut spent = Duration::ZERO;
-        let mut floor = None;
-        for l in text.lines() {
-            let v: Vec<f64> = l[1..].split_whitespace().flat_map(str::parse).collect();
-            let at = t0 + Duration::from_secs_f64(v[0].max(0.0));
-            if l.starts_with('H') && v.len() == 4 && v[1].is_finite() {
-                calib.push_hmd(at, [v[1] as f32, v[2] as f32, v[3] as f32]);
-            } else if l.starts_with('P') && v.len() == 9 {
-                let q: [f32; 4] = std::array::from_fn(|i| v[5 + i] as f32);
-                match (v[1] as usize, steamvr::front(q)) {
-                    (0, Some(f)) => calib.push_facing(at, f),
-                    (i @ 1..=2, _) => {
-                        let p = std::array::from_fn(|i| v[2 + i] as f32);
-                        calib.push_hand(at, i - 1, steamvr::wrist(i - 1, p, q))
-                    }
-                    _ => {}
-                }
-            } else if l.starts_with('F') && v.len() == 94 {
-                let started = Instant::now();
-                let dt = ((v[1] - last) as f32).clamp(0.0, 0.2);
-                last = v[1];
-                let k: Vec<_> = v[2..]
-                    .chunks(4)
-                    .map(|c| pose::Keypoint {
-                        u: c[0] as f32,
-                        v: c[1] as f32,
-                        z: c[2] as f32,
-                        score: c[3] as f32,
-                    })
-                    .collect();
-                let mut ideal = k.clone();
-                cam.rectify(&mut ideal, &lens, 1280);
-                let place = calib.step(dt);
-                let now = calib.current.map(|c| c.height(height));
-                if now.is_some() != floor.is_some()
-                    || now
-                        .zip(floor)
-                        .is_some_and(|(a, b): (f32, f32)| (a - b).abs() > 0.02)
-                {
-                    eprintln!(
-                        "{:.1} s: camera {:.2} m above the floor",
-                        v[0],
-                        now.unwrap_or(0.0)
-                    );
-                    floor = now;
-                }
-                if let Some(r) = eyes(&k, &ideal, &cam, (1280, 720)) {
-                    calib.push_head(at, r);
-                }
-                let anchor = anchor(&calib, place, at, height);
-                if std::env::var_os("FBT_LOG").is_some() {
-                    eprintln!("T {:.2}", v[0]);
-                }
-                let j = body.solve(&mut ideal, &cam, height, anchor, a.thr, dt);
-                spent = spent.max(started.elapsed());
-                if let (Some(j), Some(c)) = (j, place) {
-                    let f = c.to_world();
-                    write!(out, "{:.4}", v[0]).unwrap();
-                    for p in j {
-                        let p = p.map_or([f32::NAN; 3], &f);
-                        write!(out, ",{:.4},{:.4},{:.4}", p[0], p[1], p[2]).unwrap();
-                    }
-                    for v in body.facing(&f).unwrap_or([[f32::NAN; 3]; 4]) {
-                        write!(out, ",{:.4},{:.4},{:.4}", v[0], v[1], v[2]).unwrap();
-                    }
-                    writeln!(out).unwrap();
-                }
-            }
-        }
-        eprintln!("slowest frame {:.1} ms", spent.as_secs_f32() * 1e3);
-        if let Some(c) = calib.current {
-            let f = c.to_world();
-            let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-            eprintln!("camera at {:?}, axes {:?}", f([0.0; 3]), axes.map(&f));
-        }
     }
 }

@@ -69,6 +69,13 @@ impl Lens {
         })
     }
 
+    /// What `parse` reads.
+    pub fn to_text(self) -> String {
+        let ([fx, fy], [cx, cy]) = (self.f, self.c);
+        let k = self.k.map(|k| k.to_string()).join(" ");
+        format!("{} {} {fx} {fy} {cx} {cy} {k}", self.w, self.h)
+    }
+
     /// Whether the calibration applies to this frame size (same aspect ratio).
     pub fn fits(&self, w: usize, h: usize) -> bool {
         (w as f32 * self.h / (h as f32 * self.w) - 1.0).abs() < 0.01

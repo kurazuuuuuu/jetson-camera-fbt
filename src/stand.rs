@@ -23,7 +23,6 @@ const TOES_OUT: f32 = 18.0;
 
 pub type Joints = [Option<V3>; 23];
 
-#[derive(Default)]
 pub struct Stand {
     shape: Shape,
     on: bool,
@@ -65,7 +64,9 @@ impl Stand {
     pub fn new(shape: Shape) -> Self {
         Self {
             shape,
-            ..Default::default()
+            on: false,
+            held: 0.0,
+            weight: 0.0,
         }
     }
 
@@ -84,7 +85,7 @@ impl Stand {
     }
 
     /// Moves `joints` and the directions of hips, chest and feet towards the ideal pose while the
-    /// arms are held out. `h` is the stature.
+    /// arms are held out. `h` is the stature. Returns how far, 0 to 1.
     pub fn step(
         &mut self,
         seen: Option<Seen>,
@@ -92,13 +93,13 @@ impl Stand {
         dt: f32,
         joints: &mut Vec<Option<V3>>,
         facing: &mut Option<[V3; 4]>,
-    ) {
+    ) -> f32 {
         let Some((seen, (pose, ahead))) = seen.and_then(|s| {
             let i = ideal(&self.shape, &s, h)?;
             Some((s, i))
         }) else {
-            *self = Self::default();
-            return;
+            *self = Self::new(self.shape);
+            return 0.0;
         };
         self.held = if self.arms(&seen, h) == self.on {
             0.0
@@ -111,11 +112,11 @@ impl Stand {
         self.weight += (dt / BLEND).min(1.0) * (f32::from(self.on) - self.weight);
         let w = self.weight;
         if w < 0.01 {
-            return;
+            return 0.0;
         }
         if joints.len() < pose.len() {
             if !self.on {
-                return;
+                return 0.0;
             }
             *joints = vec![None; pose.len()];
         }
@@ -128,6 +129,7 @@ impl Stand {
             };
         }
         *facing = Some(facing.map_or(ahead, |f| std::array::from_fn(|i| mix(f[i], ahead[i]))));
+        w
     }
 }
 
@@ -157,7 +159,7 @@ mod tests {
 
     #[test]
     fn arms_out_show_the_ideal_pose() {
-        let mut s = Stand::default();
+        let mut s = Stand::new(Shape::default());
         // Arms down, then out, then down again.
         assert_eq!(run(&mut s, 0.3, 0.9, 2.0).0[11], Some([5.0, 0.5, 5.0]));
         let (j, f) = run(&mut s, 0.8, 1.38, 2.0);
@@ -176,8 +178,20 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_proportions_when_the_headset_is_gone() {
+        let shape = Shape {
+            ankle: 0.09,
+            ..Default::default()
+        };
+        let mut s = Stand::new(shape);
+        s.step(None, H, 0.1, &mut vec![], &mut None);
+        let (j, _) = run(&mut s, 0.8, 1.38, 2.0);
+        assert!((j[15].unwrap()[1] - 0.09 * H).abs() < 1e-2);
+    }
+
+    #[test]
     fn hands_held_high_or_in_front_do_not() {
-        let mut s = Stand::default();
+        let mut s = Stand::new(Shape::default());
         assert_eq!(run(&mut s, 0.8, 2.0, 2.0).0[11], Some([5.0, 0.5, 5.0]));
         assert_eq!(run(&mut s, 0.4, 1.38, 2.0).0[11], Some([5.0, 0.5, 5.0]));
     }

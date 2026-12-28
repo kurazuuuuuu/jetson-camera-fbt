@@ -55,7 +55,7 @@ pub struct PoseNet {
 /// An inference on its way through the GPU or NVDLA.
 pub struct Pending {
     run: Running,
-    crop: Crop,
+    pub crop: Crop,
     pub submitted: Instant,
     /// CPU time it took to queue all the kernels; the GPU starts on the first ones meanwhile.
     pub queueing: Duration,

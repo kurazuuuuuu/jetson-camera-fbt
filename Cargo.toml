@@ -3,6 +3,11 @@ name = "fbt"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["jetson"]
+# TensorRT and the JPEG circuit. Everything else can be built and tested on any arm64 machine.
+jetson = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

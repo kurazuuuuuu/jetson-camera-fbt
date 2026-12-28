@@ -1,10 +1,8 @@
 //! Link to the fbt SteamVR driver. The driver speaks first (HMD pose), we answer with trackers.
 //! Wire format is little endian; keep in sync with driver/driver.cpp.
-use crate::calib::Calib;
 use crate::osc::Tracker;
 use crate::smooth::{Pose, Track};
 use crate::solve::V3;
-use std::io::Write;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -16,7 +14,7 @@ const MAGIC_POSES: u32 = u32::from_le_bytes(*b"FBTP");
 const MAGIC_HMD: u32 = u32::from_le_bytes(*b"FBTH");
 const FIRST_VERSION: u32 = 0x010000;
 const MAGIC_TRACKERS: u32 = u32::from_le_bytes(*b"FBTT");
-const TRACKERS: usize = 8;
+pub const TRACKERS: usize = 8;
 
 /// Loopback and the USB cable's subnet are always allowed; anything else needs --lan.
 pub fn peer_allowed(ip: IpAddr, lan: bool) -> bool {
@@ -41,12 +39,30 @@ fn parse_hmd(m: &[u8]) -> Option<Option<V3>> {
 }
 
 /// Something SteamVR tracks: 0 is the HMD, 1 and 2 the left and right controller.
-#[derive(Debug, PartialEq)]
-struct Device {
-    what: u32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Device {
+    pub what: u32,
     /// As in SteamVR's raw space, i.e. right-handed.
-    pos: V3,
-    rot: [f32; 4],
+    pub pos: V3,
+    /// All zero if the driver did not tell.
+    pub rot: [f32; 4],
+}
+
+/// What SteamVR tracked at one time.
+#[derive(Clone, Debug)]
+pub struct Packet {
+    /// When it arrived.
+    pub at: Instant,
+    /// Of the driver.
+    pub version: u32,
+    /// HMD, left and right controller.
+    pub devices: [Option<Device>; 3],
+}
+
+/// "1.2.3" for 0x010203.
+pub fn version_text(version: u32) -> String {
+    let [_, a, b, c] = version.to_be_bytes();
+    format!("{a}.{b}.{c}")
 }
 
 /// The driver's version and what is tracked, or None for a malformed packet.
@@ -176,10 +192,10 @@ fn sender(sock: UdpSocket, out: Arc<Mutex<Output>>, rate: f32) {
 }
 
 /// A received packet with its arrival time; long ones are cut, which makes them invalid.
-type Packet = (Instant, SocketAddr, usize, [u8; 128]);
+type Raw = (Instant, SocketAddr, usize, [u8; 128]);
 
 /// Timestamps packets as they arrive rather than when the next camera frame is processed.
-fn receiver(sock: UdpSocket, tx: SyncSender<Packet>) {
+fn receiver(sock: UdpSocket, tx: SyncSender<Raw>) {
     loop {
         let mut b = [0u8; 128];
         match sock.recv_from(&mut b) {
@@ -191,13 +207,10 @@ fn receiver(sock: UdpSocket, tx: SyncSender<Packet>) {
 }
 
 pub struct Link {
-    rx: Receiver<Packet>,
-    log: Option<(Instant, std::io::BufWriter<std::fs::File>)>,
+    rx: Receiver<Raw>,
     lan: bool,
     peer: Option<(SocketAddr, Instant)>,
-    hmd_seen: Option<Instant>,
     version: u32,
-    pub calib: Calib,
     /// Longest recent silence between HMD packets, a measure of network trouble; decays.
     gap: Duration,
     out: Arc<Mutex<Output>>,
@@ -218,33 +231,12 @@ impl Link {
         }
         Ok(Self {
             rx,
-            log: None,
             lan,
             peer: None,
-            hmd_seen: None,
             version: 0,
-            calib: Calib::new(),
             gap: Duration::ZERO,
             out,
         })
-    }
-
-    pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        self.log = Some((Instant::now(), f));
-        Ok(())
-    }
-
-    /// `at` is when the frame arrived, `pts` its camera timestamp.
-    pub fn record_frame(&mut self, at: Instant, pts: f64, k: &[crate::pose::Keypoint]) {
-        if let Some((t0, w)) = &mut self.log {
-            let _ = write!(w, "F {:.4} {pts:.4}", at.duration_since(*t0).as_secs_f64());
-            for p in k.iter().take(23) {
-                let _ = write!(w, " {:.1} {:.1} {:.3} {:.2}", p.u, p.v, p.z, p.score);
-            }
-            let _ = writeln!(w);
-            let _ = w.flush();
-        }
     }
 
     pub fn connected(&self) -> bool {
@@ -257,21 +249,16 @@ impl Link {
         if !self.connected() {
             return String::new();
         }
-        let [_, a, b, c] = self.version.to_be_bytes();
-        format!("{a}.{b}.{c}")
+        version_text(self.version)
     }
 
     pub fn hmd_gap(&self) -> Duration {
         self.gap
     }
 
-    pub fn hmd_tracked(&self) -> bool {
-        self.hmd_seen
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-    }
-
-    /// Drain incoming HMD poses. Call once per frame, even without a person in view.
-    pub fn poll(&mut self) {
+    /// What arrived since the last call. Call once per frame, even without a person in view.
+    pub fn poll(&mut self) -> Vec<Packet> {
+        let mut out = vec![];
         let silent = self.peer.map_or(Duration::ZERO, |(_, t)| t.elapsed());
         self.gap = self.gap.mul_f32(0.98).max(silent);
         // Bounded so that a flood cannot stall tracking.
@@ -290,84 +277,58 @@ impl Link {
             let Some((version, devices)) = parse(&buf[..n]) else {
                 continue;
             };
-            let pose = devices.iter().find(|d| d.what == 0).map(|d| {
-                let [x, y, z] = d.pos;
-                [x, y, -z]
-            });
-            if let Some((t0, w)) = &mut self.log {
-                let [x, y, z] = pose.unwrap_or([f32::NAN; 3]);
-                let t = now.duration_since(*t0).as_secs_f64();
-                let _ = writeln!(w, "H {t:.4} {x:.4} {y:.4} {z:.4}");
-                for d in devices.iter().filter(|d| d.rot != [0.0; 4]) {
-                    let ([x, y, z], [a, b, c, q]) = (d.pos, d.rot);
-                    let _ = writeln!(
-                        w,
-                        "P {t:.4} {} {x:.4} {y:.4} {z:.4} {a:.4} {b:.4} {c:.4} {q:.4}",
-                        d.what
-                    );
-                }
-            }
             if !self.connected() {
-                let [_, a, b, c] = version.to_be_bytes();
-                eprintln!("SteamVR driver {a}.{b}.{c} connected from {from}");
-                // A new SteamVR session may have a different origin.
-                if self
-                    .peer
-                    .is_none_or(|(_, t)| t.elapsed() > Duration::from_secs(5))
-                {
-                    self.calib.reset();
-                }
+                let version = version_text(version);
+                eprintln!("SteamVR driver {version} connected from {from}");
             }
             self.peer = Some((from, now));
             self.version = version;
-            for d in devices.iter().filter(|d| d.what > 0) {
-                let side = d.what as usize - 1;
-                self.calib.push_hand(now, side, wrist(side, d.pos, d.rot));
-            }
-            if let Some(p) = pose {
-                self.hmd_seen = Some(now);
-                self.calib.push_hmd(now, p);
-                if let Some(f) = devices
-                    .iter()
-                    .find(|d| d.what == 0)
-                    .and_then(|d| front(d.rot))
-                {
-                    self.calib.push_facing(now, f);
-                }
-            }
+            out.push(Packet {
+                at: now,
+                version,
+                devices: [0, 1, 2].map(|w| devices.iter().find(|d| d.what == w).copied()),
+            });
         }
+        out
     }
 
-    /// Hand over the poses of a new camera frame, in SteamVR raw space with Unity axes;
-    /// the sending thread takes it from there.
-    pub fn send(&mut self, trackers: &[Tracker]) {
+    /// Hand over the poses of a new camera frame, in SteamVR raw space; the sending thread takes it
+    /// from there.
+    pub fn send(&mut self, now: Instant, poses: &[Option<Pose>; TRACKERS]) {
         let mut out = self.out.lock().unwrap();
-        let now = Instant::now();
         out.peer = self
             .peer
             .filter(|(_, t)| t.elapsed() < Duration::from_secs(1))
             .map(|(p, _)| p);
-        let body_yaw = trackers
-            .iter()
-            .find(|t| t.id == "1")
-            .and_then(|t| t.rot)
-            .map_or(0.0, |r| r[1]);
-        for t in trackers {
-            // The head has no slot: the HMD knows better.
-            let Some(track) =
-                t.id.parse::<usize>()
-                    .ok()
-                    .and_then(|id| out.tracks.get_mut(id.checked_sub(1)?))
-            else {
-                continue;
-            };
-            let p = t.pos;
-            // Elbows have no measured rotation; follow the hips' heading.
-            let r = t.rot.unwrap_or([0.0, body_yaw, 0.0]);
-            let q = openvr_quat(r);
-            track.push(now, [p[0], p[1], -p[2], q[0], q[1], q[2], q[3]]);
+        for (track, pose) in out.tracks.iter_mut().zip(poses) {
+            if let Some(p) = pose {
+                track.push(now, *p);
+            }
         }
     }
+}
+
+/// Sorts trackers, which are in SteamVR raw space with Unity axes, into the driver's slots.
+pub fn slots(trackers: &[Tracker]) -> [Option<Pose>; TRACKERS] {
+    let mut out = [None; TRACKERS];
+    let body_yaw = trackers
+        .iter()
+        .find(|t| t.id == "1")
+        .and_then(|t| t.rot)
+        .map_or(0.0, |r| r[1]);
+    for t in trackers {
+        // The head has no slot: the HMD knows better.
+        let id = t.id.parse::<usize>().ok();
+        let Some(slot) = id.and_then(|id| out.get_mut(id.checked_sub(1)?)) else {
+            continue;
+        };
+        let p = t.pos;
+        // Elbows have no measured rotation; follow the hips' heading.
+        let r = t.rot.unwrap_or([0.0, body_yaw, 0.0]);
+        let q = openvr_quat(r);
+        *slot = Some([p[0], p[1], -p[2], q[0], q[1], q[2], q[3]]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -458,12 +419,13 @@ mod tests {
             pos: [1.0, 2.0, 3.0],
             rot: Some([0.0, 90.0, 0.0]),
         };
+        let mut hmd = false;
         for _ in 0..200 {
-            link.poll();
-            link.send(std::slice::from_ref(&t));
+            hmd = link.poll().iter().any(|p| p.devices[0].is_some());
+            link.send(Instant::now(), &slots(std::slice::from_ref(&t)));
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(link.connected() && link.hmd_tracked());
+        assert!(link.connected() && hmd);
         eprintln!("driver {}", link.driver_version());
     }
 

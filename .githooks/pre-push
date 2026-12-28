@@ -12,8 +12,4 @@ while read -r _ sha ref _; do
 done
 [ $pushes = 1 ] || exit 0
 
-if [ -d /usr/local/cuda ] && [ -d third_party/nvinfer ]; then
-    cargo test --release >&2 || { echo "pre-push: テストが失敗した" >&2; exit 1; }
-else
-    echo "pre-push: CUDA/TensorRTがないのでテストは飛ばした。Jetsonで確認すること" >&2
-fi
+scripts/check.sh >&2 || { echo "pre-push: scripts/check.sh が失敗した" >&2; exit 1; }

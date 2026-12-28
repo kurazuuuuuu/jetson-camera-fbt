@@ -492,6 +492,8 @@ pub struct Calib {
     shift: [f32; 2],
     seen: Option<Instant>,
     standing: Standing,
+    /// Solutions found, dropped or restored that nobody has looked at yet.
+    pub news: Vec<(&'static str, CamPose)>,
 }
 
 impl Calib {
@@ -511,6 +513,7 @@ impl Calib {
             shift: [0.0; 2],
             seen: None,
             standing: Standing::default(),
+            news: vec![],
         }
     }
 
@@ -525,6 +528,7 @@ impl Calib {
     pub fn restore(&mut self, c: Option<CamPose>) {
         (self.current, self.shown) = (c, None);
         self.unproven = c.map(|_| 0.0);
+        self.news.extend(c.map(|c| ("camera_restored", c)));
     }
 
     /// The solution, if it is worth keeping for the next session.
@@ -671,7 +675,9 @@ impl Calib {
                 self.unproven = Some(0.0);
                 if at.saturating_duration_since(*self.off_since.get_or_insert(at)) > UNFIT {
                     eprintln!("camera or play space moved since the last session");
+                    let old = self.current;
                     *self = Self::new();
+                    self.news.extend(old.map(|c| ("camera_dropped", c)));
                     return;
                 }
             } else if at.saturating_duration_since(*self.off_since.get_or_insert(at)) > DRIFT_TIME {
@@ -741,6 +747,7 @@ impl Calib {
                 self.samples.len()
             );
             self.current = Some(new);
+            self.news.push(("camera_found", new));
             self.unproven = None;
             self.recollecting = false;
         }

@@ -6,7 +6,6 @@
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -14,8 +13,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CHILD: &str = "FBT_SUPERVISED";
-/// Set for every start after the first.
-const AGAIN: &str = "FBT_STARTED_AGAIN";
+/// The folder that the child records to, if it does, and the one before it, if there was any.
+const RECORDING: &str = "FBT_RECORDING";
+const PREVIOUS: &str = "FBT_PREVIOUS_RECORDING";
+/// Set for every start after the first: how all the ones since then ended.
+const REASON: &str = "FBT_RESTART_REASON";
 /// Sign of life. Some of NVIDIA's libraries print to the same pipe, but never this.
 const BEAT: u8 = 6;
 /// The same after a picture went all the way through.
@@ -56,6 +58,7 @@ extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn raise(sig: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    #[cfg(target_os = "linux")]
     fn prctl(option: i32, ...) -> i32;
     fn getppid() -> i32;
     fn _exit(code: i32) -> !;
@@ -66,6 +69,7 @@ const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
+#[cfg(target_os = "linux")]
 const PR_SET_PDEATHSIG: i32 = 1;
 
 pub fn stopping() -> bool {
@@ -118,7 +122,7 @@ pub fn must_finish() {
 static REPORT: Mutex<Option<std::io::Stdout>> = Mutex::new(None);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether this process is the child. It then follows its parent into the grave.
+/// Whether this process is the child. It then follows its parent into the grave, on Linux.
 pub fn supervised() -> bool {
     let Ok(parent) = std::env::var(CHILD) else {
         return false;
@@ -126,6 +130,7 @@ pub fn supervised() -> bool {
     WATCHED.store(true, Relaxed);
     // SAFETY: plain system calls.
     unsafe {
+        #[cfg(target_os = "linux")]
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         // It may have died before that.
         if getppid().to_string() != parent {
@@ -136,24 +141,10 @@ pub fn supervised() -> bool {
     true
 }
 
-/// Where to write a new file or directory. After a failure the arguments are the same as before, and
-/// what the last run wrote must survive.
-pub fn output(p: &Path) -> PathBuf {
-    if std::env::var_os(AGAIN).is_none() {
-        return p.into();
-    }
-    unused(p)
-}
-
-fn unused(p: &Path) -> PathBuf {
-    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = p
-        .extension()
-        .map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
-    (2..)
-        .map(|n| p.with_file_name(format!("{stem}-{n}{ext}")))
-        .find(|p| !p.exists())
-        .expect("endless")
+/// What the parent decided about this start's recording: its name, the one before it, and why the
+/// child was started again.
+pub fn recording() -> [Option<String>; 3] {
+    [RECORDING, PREVIOUS, REASON].map(|v| std::env::var(v).ok())
 }
 
 /// Tells the parent that something was done. Cheap enough to call for every picture.
@@ -194,28 +185,65 @@ const LIMITS: Limits = Limits {
     pauses: &PAUSES,
 };
 
-/// Runs this program again as a child until it ends by itself or a signal asks for the end.
-pub fn run() -> Result<()> {
+/// The parent names the recordings, because it knows what came before.
+#[derive(Default)]
+struct Names {
+    now: Option<String>,
+    previous: Option<String>,
+    /// How the children ended since `previous`.
+    reasons: Vec<String>,
+}
+
+impl Names {
+    /// Tells the next child. `ended` is how the last one ended and whether it got any picture done,
+    /// without which it has no recording. `exists` tells whether there is one of that name: the disk
+    /// may have been full.
+    fn tell(
+        &mut self,
+        c: &mut Command,
+        ended: Option<(&str, bool)>,
+        name: Option<String>,
+        exists: impl Fn(&str) -> bool,
+    ) {
+        if let Some((why, ran)) = ended {
+            if ran && self.now.as_deref().is_some_and(exists) {
+                self.previous = self.now.take();
+                self.reasons.clear();
+            }
+            self.reasons.push(why.into());
+            c.env(REASON, self.reasons.join("; "));
+        }
+        self.now = name;
+        for (var, v) in [(RECORDING, &self.now), (PREVIOUS, &self.previous)] {
+            if let Some(v) = v {
+                c.env(var, v);
+            }
+        }
+    }
+}
+
+/// Runs this program again as a child until it ends by itself or a signal asks for the end. `name`
+/// makes the name of a new recording, if one is wanted, and `exists` tells whether there is one.
+pub fn run(name: impl Fn() -> Option<String>, exists: impl Fn(&str) -> bool) -> Result<()> {
     let exe = std::env::current_exe().context("own path")?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    watch(&LIMITS, || {
+    let mut names = Names::default();
+    watch(&LIMITS, |ended| {
         let mut c = Command::new(&exe);
         c.args(&args);
+        names.tell(&mut c, ended, name(), &exists);
         c
     })
 }
 
-fn watch(limits: &Limits, command: impl Fn() -> Command) -> Result<()> {
+/// `command` is told how the last child ended, and whether it got any picture done.
+fn watch(limits: &Limits, mut command: impl FnMut(Option<(&str, bool)>) -> Command) -> Result<()> {
     WATCHING.store(true, Relaxed);
     let (mut failures, mut never_ran) = (0, 0);
-    let mut again = false;
+    let mut last: Option<(String, bool)> = None;
     loop {
         let started = Instant::now();
-        let mut c = command();
-        if again {
-            c.env(AGAIN, "1");
-        }
-        again = true;
+        let c = command(last.as_ref().map(|(why, ran)| (why.as_str(), *ran)));
         let (how, ran) = once(limits, c)?;
         if stopping() {
             return Ok(());
@@ -241,6 +269,7 @@ fn watch(limits: &Limits, command: impl Fn() -> Command) -> Result<()> {
         let pause = limits.pauses[failures.min(limits.pauses.len() - 1)];
         failures += 1;
         eprintln!("the tracker {why}; starting it again in {pause} s");
+        last = Some((why, ran));
         let until = Instant::now() + Duration::from_secs(pause);
         while Instant::now() < until {
             if stopping() {
@@ -381,7 +410,13 @@ mod tests {
         let n = std::env::temp_dir().join(format!("fbt-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&n);
         let script = format!("echo >> {0}; N=$(wc -l < {0}); {script}", n.display());
-        let r = watch(&FAST, || sh(&script));
+        let mut names = Names::default();
+        let r = watch(&FAST, |ended| {
+            let mut c = sh(&script);
+            let name = format!("rec{}", names.reasons.len());
+            names.tell(&mut c, ended, Some(name), |_| true);
+            c
+        });
         let count = std::fs::read_to_string(&n).unwrap().lines().count();
         std::fs::remove_file(&n).unwrap();
         (r, count)
@@ -442,7 +477,7 @@ mod tests {
             return;
         }
         stop_on_signals();
-        let r = watch(&LIMITS, || {
+        let r = watch(&LIMITS, |_| {
             let mut c = Command::new(std::env::current_exe().unwrap());
             c.args([
                 "--exact",
@@ -468,6 +503,9 @@ mod tests {
             (&[(0, SIGINT), (330, SIGINT)], false),
         ];
         for (k, (signals, finishes)) in cases.into_iter().enumerate() {
+            if signals[0].1 == SIGKILL && !cfg!(target_os = "linux") {
+                continue;
+            }
             let mark = std::env::temp_dir().join(format!("fbt-{}-mark{k}", std::process::id()));
             let _ = std::fs::remove_file(&mark);
             let mut c = Command::new(std::env::current_exe().unwrap())
@@ -497,10 +535,40 @@ mod tests {
     }
 
     #[test]
-    fn a_child_knows_that_it_was_started_again() {
+    fn a_child_knows_what_came_before() {
+        let told = |c: &Command| {
+            [RECORDING, PREVIOUS, REASON].map(|k| {
+                let (_, v) = c.get_envs().find(|(n, _)| *n == k)?;
+                Some(v?.to_string_lossy().into_owned())
+            })
+        };
+        let mut names = Names::default();
+        let mut start = |name: &str, ended| {
+            let mut c = Command::new("fbt");
+            names.tell(&mut c, ended, Some(name.into()), |n| n != "full");
+            told(&c)
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(start("a", None), [some("a"), None, None]);
+        let next = start("b", Some(("stopped responding", true)));
+        assert_eq!(next, [some("b"), some("a"), some("stopped responding")]);
+        // Failed before its first picture, so there is no recording of that name.
+        let next = start("c", Some(("failed with code 1", false)));
+        let why = some("stopped responding; failed with code 1");
+        assert_eq!(next, [some("c"), some("a"), why]);
+        // Ran, but could not record.
+        let next = start("full", Some(("ended by signal 6", true)));
+        assert_eq!(next[1..], [some("c"), some("ended by signal 6")]);
+        let next = start("d", Some(("stopped responding", true)));
+        let why = some("ended by signal 6; stopped responding");
+        assert_eq!(next, [some("d"), some("c"), why]);
+    }
+
+    #[test]
+    fn a_child_is_told_through_its_environment() {
         let (r, n) = starts(
             "again",
-            "printf '\\005'; [ $N = 1 ] && [ -z \"$FBT_STARTED_AGAIN\" ] && exit 1; [ $N = 2 ] && [ -n \"$FBT_STARTED_AGAIN\" ]",
+            "printf '\\005'; [ $N = 1 ] && [ \"$FBT_RECORDING$FBT_RESTART_REASON\" = rec0 ] && exit 1; [ $N = 2 ] && [ \"$FBT_PREVIOUS_RECORDING $FBT_RESTART_REASON\" = 'rec0 failed with code 1' ]",
         );
         assert!(r.is_ok() && n == 2, "{n}");
     }
@@ -512,22 +580,8 @@ mod tests {
     }
 
     #[test]
-    fn keeps_what_was_written_before_a_restart() {
-        let p = std::env::temp_dir().join(format!("fbt-{}-rec.txt", std::process::id()));
-        std::fs::write(&p, "").unwrap();
-        assert_eq!(output(&p), p);
-        let second = unused(&p);
-        assert!(second != p && second.to_string_lossy().ends_with("-rec-2.txt"));
-        std::fs::write(&second, "").unwrap();
-        assert!(unused(&p).to_string_lossy().ends_with("-rec-3.txt"));
-        for f in [p, second] {
-            std::fs::remove_file(f).unwrap();
-        }
-    }
-
-    #[test]
     fn a_program_that_is_missing_counts_as_a_failed_start() {
-        let e = watch(&FAST, || Command::new("/nonexistent/fbt")).unwrap_err();
+        let e = watch(&FAST, |_| Command::new("/nonexistent/fbt")).unwrap_err();
         assert!(e.to_string().contains("could not be started"), "{e}");
     }
 

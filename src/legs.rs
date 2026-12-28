@@ -5,6 +5,7 @@
 //! Known limit: seen by one camera, a foot lifted slightly looks the same as one set further
 //! back. Feet that could be standing are taken to be standing.
 use crate::filter::{Gate, OneEuro};
+use crate::shape::Shape;
 use crate::solve::{cross, norm, sub, V3};
 
 fn add(a: V3, b: V3) -> V3 {
@@ -17,25 +18,10 @@ fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// As shares of the stature (Drillis & Contini).
-const BONES: [(usize, usize, f32); 12] = [
-    (0, 2, 0.186),
-    (1, 3, 0.186),
-    (2, 4, 0.146),
-    (3, 5, 0.146),
-    (6, 8, 0.245),
-    (7, 9, 0.245),
-    (8, 10, 0.246),
-    (9, 11, 0.246),
-    (0, 6, 0.288),
-    (1, 7, 0.288),
-    (0, 1, 0.21),
-    (6, 7, 0.11),
-];
+/// Joints of a foot, shares of the stature: their distances, and those to the ankle and the floor.
 const FOOT: [(usize, usize, f32); 3] = [(0, 1, 0.045), (0, 2, 0.125), (1, 2, 0.120)];
 const FOOT_ANKLE: [f32; 3] = [0.105, 0.095, 0.055];
 const FOOT_H: [f32; 3] = [0.012, 0.012, 0.020];
-const ANKLE_H: f32 = 0.045;
 
 /// Keypoints below this confidence hardly count.
 const THR: f32 = 0.35;
@@ -51,8 +37,6 @@ const BONE: f32 = 0.02;
 const NECK_BACK: f32 = 0.13;
 const NECK_DOWN: f32 = 0.11;
 const NECK: f32 = 0.05;
-/// Distance from the HMD to the middle of the shoulders, as a share of the stature.
-const HEAD: f32 = 0.143;
 /// Hips in front of or behind the shoulders, m, and how much more per m of ducking.
 const LEAN: f32 = 0.05;
 const LEAN_DUCK: f32 = 0.6;
@@ -242,6 +226,7 @@ pub struct Anchor {
 
 /// Works in a level space with its origin at the camera: x right, y up, z away.
 pub struct Solver {
+    shape: Shape,
     /// Axes of that space in camera coordinates.
     q: [V3; 3],
     /// Shoulders to ankles, COCO order from keypoint 5 on.
@@ -287,8 +272,9 @@ struct Obs<'a> {
 }
 
 impl Solver {
-    pub fn new() -> Self {
+    pub fn new(shape: Shape) -> Self {
         Self {
+            shape,
             q: [[0.0; 3]; 3],
             x: None,
             feet: [None; 2],
@@ -398,8 +384,9 @@ impl Solver {
     /// with focal length `f` (pixels) sees it, `h` is the stature.
     pub fn step(&mut self, k: &[V3; 23], at: &Anchor, h: f32, f: f32, dt: f32) -> [Option<V3>; 23] {
         let (mut k, dt) = (*k, dt.clamp(1e-3, 0.2));
+        let shape = self.shape;
         if k[11][2].max(k[12][2]) <= THR {
-            *self = Self::new();
+            *self = Self::new(self.shape);
             return [None; 23];
         }
         let away = sub([0.0, 0.0, 1.0], mul(at.up, at.up[2]));
@@ -466,7 +453,7 @@ impl Solver {
         let mut pred = pred;
         if self.heading[2] < -0.3 {
             let mid = |x: &[V3; 12], i: usize| mul(add(x[i], x[i + 1]), 0.5);
-            for (i, len) in [(0, HEAD * h), (6, 0.288 * h)] {
+            for (i, len) in [(0, shape.head * h), (6, shape.torso * h)] {
                 let from = if i == 0 { hmd } else { mid(&pred, 0) };
                 let far = sphere(from, len, mul(add(ray[i + 5], ray[i + 6]), 0.5))[1];
                 let off = far[2] - mid(&pred, i)[2];
@@ -479,7 +466,7 @@ impl Solver {
             }
         }
         let (mut x, mut pred) = (pred, pred);
-        let feet = self.lift([x[6], x[7]], [ray[15], ray[16]], fl + ANKLE_H * h, dt);
+        let feet = self.lift([x[6], x[7]], [ray[15], ray[16]], fl + shape.ankle * h, dt);
         for i in 0..2 {
             (pred[i + 10], sd[i + 10]) = (feet[i], FOOT_SD);
             x[i + 10] = feet[i];
@@ -506,7 +493,7 @@ impl Solver {
             for _ in 0..if self.x.is_some() { ITERS } else { 15 } {
                 let mut n = Rows::<36>::new();
                 self.points(&mut n, &x, &pred, &obs);
-                for (i, j, l) in BONES {
+                for (i, j, l) in shape.bones() {
                     self.bone(&mut n, &x, i, j, l * h);
                 }
                 let (sh, hp) = ((x[0][2] + x[1][2]) / 2.0, (x[6][2] + x[7][2]) / 2.0);
@@ -521,9 +508,9 @@ impl Solver {
                 let d = sub(mul(add(x[0], x[1]), 0.5), hmd);
                 let l = norm(d).max(1e-3);
                 let u = mul(d, 0.5 / l);
-                n.add(&[(0, u), (1, u)], l - HEAD * h, BONE.powi(-2));
+                n.add(&[(0, u), (1, u)], l - shape.head * h, BONE.powi(-2));
                 let z = |v: f32| [0.0, 0.0, v];
-                for (l, r, width) in [(0, 1, 0.21 * h), (6, 7, 0.11 * h)] {
+                for (l, r, width) in [(0, 1, shape.shoulders * h), (6, 7, shape.hips * h)] {
                     n.add(
                         &[(r, z(1.0)), (l, z(-1.0))],
                         x[r][2] - x[l][2] + self.heading[0] * width,
@@ -544,7 +531,7 @@ impl Solver {
                 let r = [x[7][0] - x[6][0], 0.0, SHRINK * (x[7][2] - x[6][2])];
                 let len = r[0].hypot(r[2]);
                 for (hip, kn, an) in [(6, 8, 10), (7, 9, 11)] {
-                    let y = x[an][1] - fl - ANKLE_H * h;
+                    let y = x[an][1] - fl - shape.ankle * h;
                     if y < 0.0 {
                         self.ground(&mut n, an, y, 0.0);
                     }
@@ -581,24 +568,27 @@ impl Solver {
                 let ext = EXT + EXT_V * dot(v, self.vel).max(0.0);
                 let ry = ray[an + 5];
                 // Could this leg be standing on the floor? Then it is.
-                let g = mul(ry, (fl + ANKLE_H * h) / ry[1].min(-0.05));
-                let stand = if norm(sub(x[hip], g)) > REACH * 0.491 * h {
+                let g = mul(ry, (fl + shape.ankle * h) / ry[1].min(-0.05));
+                let stand = if norm(sub(x[hip], g)) > REACH * (shape.thigh + shape.shin) * h {
                     None
                 } else {
-                    sphere(x[hip], 0.245 * h, ray[kn + 5])
+                    sphere(x[hip], shape.thigh * h, ray[kn + 5])
                         .into_iter()
-                        .map(|k| (k, (norm(sub(k, g)) - 0.246 * h).abs()))
+                        .map(|k| (k, (norm(sub(k, g)) - shape.shin * h).abs()))
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                 };
                 let (k, a, wait) = match stand {
                     None if dot(v, sub(x[hip], x[kn])) > ext => {
-                        let k = sphere(x[hip], 0.245 * h, ray[kn + 5])
+                        let k = sphere(x[hip], shape.thigh * h, ray[kn + 5])
                             .into_iter()
                             .max_by(far)
                             .unwrap();
                         (
                             k,
-                            sphere(k, 0.246 * h, ry).into_iter().min_by(far).unwrap(),
+                            sphere(k, shape.shin * h, ry)
+                                .into_iter()
+                                .min_by(far)
+                                .unwrap(),
                             0.0,
                         )
                     }
@@ -644,11 +634,11 @@ impl Solver {
             [d[0], 0.0, d[2]]
         });
         // As level as the less level one: raising a knee is not sitting.
-        let level = norm(thigh[0]).min(norm(thigh[1])) / (0.245 * h);
+        let level = norm(thigh[0]).min(norm(thigh[1])) / (shape.thigh * h);
         let seated = ((level - SEATED[0]) / (SEATED[1] - SEATED[0])).clamp(0.0, 1.0);
         let along = add(thigh[0], thigh[1]);
         let len = norm(along);
-        if len > 0.245 * h {
+        if len > shape.thigh * h {
             let a = seated * (dt / HEADING_TIME).min(1.0);
             let to = mul(along, 1.0 / len);
             self.heading = add(self.heading, mul(sub(to, self.heading), a));
@@ -714,7 +704,7 @@ impl Solver {
         let mut stance = self.stance.unwrap_or([[hips, 0.0]; 2]);
         for (side, [to, down]) in stance.iter_mut().enumerate() {
             let (kn, an) = (x[side + 8], x[side + 10]);
-            let up = ((an[1] - fl - ANKLE_H * h) / RAISED).max(0.0);
+            let up = ((an[1] - fl - shape.ankle * h) / RAISED).max(0.0);
             let air = up * up / (1.0 + up * up);
             *to += air * beyond(hips - was, 0.0);
             if let Some(seen) = seen[side] {
@@ -737,13 +727,13 @@ impl Solver {
         let (mut short, mut sum) = (0.0, 0.0);
         for (hip, kn, an) in [(6, 8, 10), (7, 9, 11)] {
             let (a, b) = (sub(x[hip], x[kn]), sub(x[kn], x[an]));
-            let (la, lb) = (0.245 * h, 0.246 * h);
+            let (la, lb) = (shape.thigh * h, shape.shin * h);
             let cos = dot(a, b) / (norm(a) * norm(b)).max(1e-3);
             let d = norm(sub(x[hip], x[an])).max(1e-3);
             let miss = (la * la + lb * lb + 2.0 * la * lb * cos).max(0.0).sqrt() - d;
             // Upright legs with the foot on the floor count.
             let upright = (((x[hip][1] - x[an][1]) / d - 0.85) / 0.1).clamp(0.0, 1.0);
-            let raised = (x[an][1] - fl - ANKLE_H * h) / RAISED;
+            let raised = (x[an][1] - fl - shape.ankle * h) / RAISED;
             let w = upright * (1.0 - raised).clamp(0.0, 1.0);
             (short, sum) = (short + w * miss, sum + w);
         }
@@ -793,21 +783,28 @@ mod tests {
     /// drawn back. Returns the largest error of that elbow and of the shoulders, m.
     fn reach(controller: bool) -> (f32, f32) {
         let h = 1.7;
-        let mut s = Solver::new();
+        let shape = Shape::default();
+        let mut s = Solver::new(shape);
         let (mut elbow, mut torso) = (0f32, 0f32);
         for n in 0..300 {
             // y up, seen from 1 m above the floor.
             let a = 0.7 + 0.7 * (n as f32 * 0.04).sin();
             let y = |v: f32| v - 1.0;
-            let (sh, hip, z) = (0.105 * h, 0.055 * h, 2.6);
-            let mut p = [[0.0, y(1.608), 2.47]; 23];
+            let (sh, hip, z) = (shape.shoulders / 2.0 * h, shape.hips / 2.0 * h, 2.6);
+            // The HMD in front of the shoulders.
+            let head = ((shape.head * h).powi(2) - 0.13f32.powi(2)).sqrt();
+            let ankle = shape.ankle * h;
+            let knee = ankle + (shape.shin * h).hypot(-0.03);
+            let hips = knee + shape.thigh * h;
+            let top = hips + shape.torso * h;
+            let mut p = [[0.0, y(top + head), 2.47]; 23];
             for (i, side) in [(0, 1.0), (1, -1.0)] {
-                p[5 + i] = [side * sh, y(1.401), z];
-                p[7 + i] = [side * sh, y(1.401 - 0.186 * h), z];
-                p[9 + i] = [side * sh, y(1.401 - 0.332 * h), z];
-                p[11 + i] = [side * hip, y(0.911), z];
-                p[13 + i] = [side * hip, y(0.495), z - 0.03];
-                p[15 + i] = [side * hip, y(0.077), z];
+                p[5 + i] = [side * sh, y(top), z];
+                p[7 + i] = [side * sh, y(top - 0.186 * h), z];
+                p[9 + i] = [side * sh, y(top - 0.332 * h), z];
+                p[11 + i] = [side * hip, y(hips), z];
+                p[13 + i] = [side * hip, y(knee), z - 0.03];
+                p[15 + i] = [side * hip, y(ankle), z];
                 let b = 17 + 3 * i;
                 p[b] = [side * hip, y(0.02), z - 0.15];
                 p[b + 1] = [side * (hip + 0.08), y(0.02), z - 0.13];

@@ -18,6 +18,7 @@ mod legs;
 mod osc;
 mod pipeline;
 mod pose;
+mod shape;
 mod smooth;
 mod solve;
 mod stand;
@@ -210,11 +211,11 @@ struct Body {
 }
 
 impl Body {
-    fn new(a: &Args) -> Self {
+    fn new(a: &Args, shape: shape::Shape) -> Self {
         Self {
             bbox: None,
             root: None,
-            legs: legs::Solver::new(),
+            legs: legs::Solver::new(shape),
             anchor: None,
             dist: filter::OneEuro::new(0.5, 0.1),
             joints: {
@@ -456,9 +457,18 @@ fn watched(a: &Args) -> bool {
     is_live(&a.input) && a.frames.is_none() && !a.alone
 }
 
-fn track(a: Arc<Args>) -> Result<()> {
-    trt::separate_queues();
-    let mut settings = web::Settings {
+/// The proportions of the user's body, if somebody measured them.
+fn shape(a: &Args) -> Result<shape::Shape> {
+    let p = a.config.with_file_name("body.conf");
+    let text = match std::fs::read_to_string(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        r => r.with_context(|| format!("{}", p.display()))?,
+    };
+    shape::Shape::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+}
+
+fn settings(a: &Args) -> web::Settings {
+    let mut s = web::Settings {
         user_height: 1.7,
         hfov: 70.0,
         cam_height: 1.0,
@@ -466,10 +476,16 @@ fn track(a: Arc<Args>) -> Result<()> {
         elbows: 0.0,
     };
     if let Ok(t) = std::fs::read_to_string(&a.config) {
-        settings.apply(&t);
+        s.apply(&t);
     }
+    s
+}
+
+fn track(a: Arc<Args>) -> Result<()> {
+    trt::separate_queues();
+    let shape = shape(&a)?;
     let shared = Arc::new(web::Shared::new(
-        settings,
+        settings(&a),
         a.config.clone(),
         a.driver_zip.clone(),
         a.calibrator.clone(),
@@ -531,8 +547,8 @@ fn track(a: Arc<Args>) -> Result<()> {
         grabber: Some(grabber),
     };
 
-    let mut body = Body::new(&a);
-    let mut stand = stand::Stand::default();
+    let mut body = Body::new(&a, shape);
+    let mut stand = stand::Stand::new(shape);
     let (mut t_det, mut t_pose, mut t_decode, mut t_post) = (vec![], vec![], vec![], vec![]);
     let (mut t_prep, mut t_queue, mut t_idle, mut t_age) = (vec![], vec![], vec![], vec![]);
     let mut gpu_free: Option<Instant> = None;
@@ -651,7 +667,7 @@ fn track(a: Arc<Args>) -> Result<()> {
         }
         if joints.is_none() {
             lost += 1;
-            body = Body::new(&a);
+            body = Body::new(&a, shape);
         }
         // Lets the capture thread start on the next picture.
         answer.bbox = body.bbox;
@@ -757,8 +773,8 @@ mod tests {
         let a = Args::parse_from(["fbt"]);
         let lens = solve::Lens::parse(&std::fs::read_to_string("lens.conf").unwrap()).unwrap();
         let cam = solve::Camera::from_lens(1280, 720, &lens);
-        let height = 1.7;
-        let (mut calib, mut body) = (calib::Calib::new(), Body::new(&a));
+        let height = settings(&a).user_height;
+        let (mut calib, mut body) = (calib::Calib::new(), Body::new(&a, shape(&a).unwrap()));
         let t0 = Instant::now() + Duration::from_secs(1);
         let mut last = 0.0;
         let mut spent = Duration::ZERO;

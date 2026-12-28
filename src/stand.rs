@@ -1,6 +1,7 @@
 //! VRChat remembers where each tracker sits on the avatar at the moment of its calibration, so
 //! any measuring error of that moment stays until the next one. While the user holds their arms
 //! out for it, the trackers therefore show an ideal upright pose below the HMD.
+use crate::shape::Shape;
 use crate::solve::{cross, V3};
 
 /// Hands this far apart, as a share of the stature, and at most HAND_LOW m below the HMD and
@@ -17,16 +18,6 @@ const HOLD: f32 = 0.4;
 /// Time constant for moving to the ideal pose and back, s.
 const BLEND: f32 = 0.12;
 
-/// Half the distance between left and right, height above the floor, and distance behind the HMD,
-/// as shares of the stature. Rough averages.
-const POSE: [(usize, V3); 5] = [
-    (5, [0.105, 0.818, 0.075]),
-    (7, [0.291, 0.818, 0.075]),
-    (11, [0.055, 0.530, 0.075]),
-    (13, [0.055, 0.290, 0.090]),
-    (15, [0.055, 0.045, 0.110]),
-];
-
 /// People stand with their toes turned out by about this much, degrees.
 const TOES_OUT: f32 = 18.0;
 
@@ -34,6 +25,7 @@ pub type Joints = [Option<V3>; 23];
 
 #[derive(Default)]
 pub struct Stand {
+    shape: Shape,
     on: bool,
     /// How long the arms say otherwise, s.
     held: f32,
@@ -48,7 +40,7 @@ pub struct Seen {
     pub floor: f32,
 }
 
-fn ideal(s: &Seen, h: f32) -> Option<(Joints, [V3; 4])> {
+fn ideal(shape: &Shape, s: &Seen, h: f32) -> Option<(Joints, [V3; 4])> {
     let n = s.face[0].hypot(s.face[2]);
     if n < 0.3 {
         return None;
@@ -56,7 +48,7 @@ fn ideal(s: &Seen, h: f32) -> Option<(Joints, [V3; 4])> {
     let front = [s.face[0] / n, 0.0, s.face[2] / n];
     let right = cross([0.0, 1.0, 0.0], front);
     let mut out = [None; 23];
-    for (i, [side, up, back]) in POSE {
+    for (i, [side, up, back]) in shape.standing() {
         for (j, side) in [(i, -side), (i + 1, side)] {
             let mut p: V3 =
                 std::array::from_fn(|a| s.hmd[a] + h * (side * right[a] - back * front[a]));
@@ -70,6 +62,13 @@ fn ideal(s: &Seen, h: f32) -> Option<(Joints, [V3; 4])> {
 }
 
 impl Stand {
+    pub fn new(shape: Shape) -> Self {
+        Self {
+            shape,
+            ..Default::default()
+        }
+    }
+
     fn arms(&self, s: &Seen, h: f32) -> bool {
         let [Some(l), Some(r)] = s.hands else {
             return false;
@@ -95,7 +94,7 @@ impl Stand {
         facing: &mut Option<[V3; 4]>,
     ) {
         let Some((seen, (pose, ahead))) = seen.and_then(|s| {
-            let i = ideal(&s, h)?;
+            let i = ideal(&self.shape, &s, h)?;
             Some((s, i))
         }) else {
             *self = Self::default();
@@ -136,6 +135,8 @@ impl Stand {
 mod tests {
     use super::*;
 
+    const H: f32 = 1.72;
+
     fn seen(hand: f32, y: f32) -> Option<Seen> {
         Some(Seen {
             hmd: [1.0, 1.62, 2.0],
@@ -149,7 +150,7 @@ mod tests {
         let mut out = (vec![], None);
         for _ in 0..(secs * 80.0) as usize {
             out = (vec![Some([5.0, 0.5, 5.0]); 23], Some([[1.0, 0.0, 0.0]; 4]));
-            s.step(seen(hand, y), 1.7, 1.0 / 80.0, &mut out.0, &mut out.1);
+            s.step(seen(hand, y), H, 1.0 / 80.0, &mut out.0, &mut out.1);
         }
         out
     }
@@ -162,7 +163,11 @@ mod tests {
         let (j, f) = run(&mut s, 0.8, 1.38, 2.0);
         let (l, r) = (j[15].unwrap(), j[16].unwrap());
         assert!(l[0] < 1.0 && r[0] > 1.0 && (l[0] + r[0] - 2.0).abs() < 1e-2);
-        assert!((l[1] - 0.0765).abs() < 1e-2 && l[2] < 1.85, "{l:?}");
+        let feet = [s.shape.ankle * H, 2.0 - s.shape.stand_ankle_back * H];
+        assert!(
+            (l[1] - feet[0]).abs() < 1e-2 && (l[2] - feet[1]).abs() < 0.03,
+            "{l:?}"
+        );
         let f = f.unwrap();
         assert!(f[..2].iter().all(|v| v[2] > 0.99));
         // Toes out: the left foot to the left.

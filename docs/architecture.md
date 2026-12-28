@@ -1,0 +1,48 @@
+# 構成
+
+## 処理の流れ
+
+    カメラ / 動画
+      → capture, jpeg      画像を取り出し、BGRxに展開
+      → detect, image      人を探し、切り出す
+      → pose, trt, head    姿勢推定 (GPU か NVDLA)
+      → filter             飛んだ検出を捨てる・平滑化
+      → calib              HMDと映像からカメラの位置を求める
+      → legs / solve       3D化 (HMDあり / なし)
+      → stand              VRChatキャリブレーション用の立ち姿勢
+      → smooth, steamvr    補間してドライバへ (UDP 39600)
+      → osc, web           VRChat OSC、Webプレビュー
+
+画像の展開・切り出し、GPUへの投入、結果の受け取りは、`pipeline` が別スレッドで重ねる。
+
+## Jetson側 (`src/`, `shim/`)
+
+| ファイル | 役割 | Jetson依存 |
+|---|---|---|
+| `main.rs` | 引数、メインループ、記録の再生テスト | |
+| `capture.rs` | GStreamerからのフレーム取得 | V4L2 / CSI / nvvidconv |
+| `jpeg.rs`, `shim/jpeg.cpp` | libjpeg-turboでの展開 | |
+| `image.rs` | 切り出しと正規化 | arm64 |
+| `detect.rs` | 人の検出 | TensorRT |
+| `pose.rs` | 姿勢推定の結果の復号。RTMW3Dの奥行きは `(bin / (bins/2) - 1) * 2.1744869` m (MMPose SimCC3DLabel) | TensorRT |
+| `head.rs`, `shim/head.cpp` | DLA用モデルの後段をCPUで計算 | arm64 (fp16) |
+| `trt.rs`, `shim/trt.cpp` | TensorRTの薄いラッパー | CUDA / TensorRT |
+| `pipeline.rs` | 上の処理を重ねる。誰もいない間は毎秒約10回だけ人を探す | |
+| `filter.rs` | 1〜2フレームだけ飛んだ検出を3D化の前に捨て (`Gate`)、信頼度の低い関節ほど強く平滑化 | |
+| `calib.rs` | カメラの位置・傾き・遅延の自動推定 | |
+| `legs.rs` | HMDがある時の3D化 | |
+| `solve.rs` | HMDがない時の3D化 (プレビュー用)、カメラとレンズの計算 | |
+| `stand.rs` | VRChatのキャリブレーション用の立ち姿勢 | |
+| `smooth.rs` | フレーム間の補間 | |
+| `steamvr.rs` | ドライバとの通信 | |
+| `osc.rs` | VRChat OSCトラッカー | |
+| `web.rs`, `web/` | プレビュー、設定、ドライバ配布 | |
+
+3D化の考え方は [tracking.md](tracking.md)。
+
+## PC側 (`driver/`)
+
+- `driver.cpp` SteamVRドライバ。**通信形式は `src/steamvr.rs` と揃えて変更する**
+- `openvr/openvr_driver.h` は `GetPose` だけMinGW用に変更してある (MSVCの呼び出し規約に合わせるため)。更新する時に消さない
+- `pkg/` 配布するzipの中身
+- `test/mock_host.cpp` ネイティブ版ドライバを読み込む模擬vrserver

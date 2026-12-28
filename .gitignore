@@ -1,0 +1,11 @@
+target/
+third_party/
+dump/
+recordings/
+models/
+dist/
+__pycache__/
+# Body size, camera placement and lens of this installation
+*.conf
+*.conf.views.npz
+driver/pkg/fbt/bin/

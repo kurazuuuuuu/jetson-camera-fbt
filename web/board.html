@@ -1,0 +1,11 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>校正用の模様</title>
+<style>html,body{margin:0;height:100%;background:#fff;overflow:hidden}canvas{display:block;position:fixed;top:0;left:0;width:100%;height:100%}#t{position:fixed;inset:auto 0 0;text-align:center;font:14px system-ui,sans-serif;color:#555;padding:4px}</style>
+<canvas id="c"></canvas><div id="t">タップで全画面。明るさは中くらい、自動ロック(画面オフ)は切っておく</div>
+<script>
+const c=document.getElementById("c"),t=document.getElementById("t");let lock;
+function draw(){const r=devicePixelRatio||1,b=c.getBoundingClientRect(),w=c.width=Math.round(b.width*r),h=c.height=Math.round(b.height*r),g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,w,h);
+let nx=10,ny=7;if(h>w)[nx,ny]=[7,10];const s=Math.floor(Math.min(w/(nx+1.2),h/(ny+1.2))),x0=(w-s*nx)>>1,y0=(h-s*ny)>>1;g.fillStyle="#000";
+for(let y=0;y<ny;y++)for(let x=0;x<nx;x++)if((x+y)%2==0)g.fillRect(x0+x*s,y0+y*s,s,s)}
+new ResizeObserver(draw).observe(c);
+onclick=async()=>{t.hidden=true;try{await document.documentElement.requestFullscreen()}catch{}try{lock=await navigator.wakeLock.request("screen")}catch{}};
+</script></html>

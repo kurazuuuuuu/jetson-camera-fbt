@@ -1,0 +1,755 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FBT</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fff; --ink: #16181a; --dim: #565d62; --line: #d5d9db; --pane: #eceeef; --good: #137a41; --warn: #8a5a00; --bad: #b3261e; --l: #1f7fc8; --r: #d9581f;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151719; --ink: #e9ebec; --dim: #a2abb0; --line: #353b3f; --pane: #1e2225; --good: #5fd08a; --warn: #ffc93c; --bad: #ff8f86; --l: #6cc5ff; --r: #ff9a6c; }
+}
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 system-ui, "Yu Gothic UI", "Hiragino Sans", "Noto Sans JP", sans-serif; }
+.wide { max-width: 1320px; margin: auto; padding-inline: max(16px, 2.5vw); }
+[hidden] { display: none !important; }
+:focus-visible { outline: 3px solid #3b82f6; outline-offset: 2px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* The band: loud when the user has to do something, quiet when all is well. */
+#band { border-bottom: 1px solid var(--line); }
+#band .wide { display: grid; align-content: center; min-height: clamp(150px, 24vh, 210px); padding-block: 14px; }
+#band p { margin: 0; font-size: clamp(17px, 1.7vw, 22px); font-weight: 600; }
+#band #act { font-size: clamp(34px, min(9.6vw, 13vh), 72px); font-weight: 800; line-height: 1.15; word-break: keep-all; overflow-wrap: anywhere; }
+#band.long #act { font-size: clamp(25px, min(6.6vw, 9vh), 46px); word-break: normal; }
+#band #more { font-weight: 400; }
+#band[data-tone=act] { background: #ffc93c; color: #1a1400; }
+#band[data-tone=busy] { background: #1d5bc4; color: #fff; }
+#band[data-tone=hold] { background: #137a41; color: #fff; }
+#band[data-tone=bad] { background: #b3261e; color: #fff; }
+#band[data-tone=ok] #act::before { content: "✓ "; color: var(--good); }
+#band progress { appearance: none; width: 100%; height: 12px; margin-top: 8px; border: 0; border-radius: 6px; overflow: hidden; background: #0004; }
+#band progress::-webkit-progress-bar { background: #0004; }
+#band progress::-webkit-progress-value { background: #fff; }
+#band progress::-moz-progress-bar { background: #fff; }
+#band button { justify-self: start; margin-top: 8px; background: #1a1400; color: #fff; }
+
+#steps { display: flex; flex-wrap: wrap; gap: 0 clamp(8px, 2vw, 26px); list-style: none; margin: 0; padding: 8px 0; color: var(--dim); font-size: 14px; }
+#steps li::before { content: "○ "; }
+#steps .ok::before { content: "✓ "; color: var(--good); font-weight: 700; }
+#steps .now { color: var(--ink); font-weight: 700; }
+#steps .now::before { content: "▶ "; color: var(--warn); }
+
+#views { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; }
+figure { margin: 0; display: flex; flex-direction: column; }
+.pic { position: relative; background: var(--pane); border-radius: 4px; overflow: hidden; }
+#cam { aspect-ratio: 16/9; background: #0c0d0e; }
+.pic canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#cam::after { content: ""; position: absolute; inset: 0; pointer-events: none; border: 0 solid #ffc93c; }
+#cam.low::after { border-bottom-width: 7px; }
+#cam.high::after { border-top-width: 7px; }
+#views.old { opacity: .35; }
+#none { position: absolute; inset: 0; display: grid; place-items: center; color: #a2abb0; }
+#space { flex: 1; }
+#room { cursor: grab; touch-action: pan-y; }
+figcaption { padding-block: 6px; min-height: 38px; font-size: 14px; color: var(--dim); }
+figcaption b { color: var(--warn); }
+.cal #views { grid-template-columns: minmax(0, 1fr); }
+.cal #cam { width: min(100%, 118vh); margin: auto; }
+.cal #space3d, .cal #steps { display: none; }
+
+#more-info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 40px; padding-block: 12px 48px; align-items: start; }
+details { border-bottom: 1px solid var(--line); scroll-margin-top: 12px; }
+summary { display: flex; align-items: center; gap: 12px; min-height: 54px; cursor: pointer; font-weight: 600; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; width: 1em; text-align: center; font-size: 20px; color: var(--dim); }
+[open] > summary::after { content: "−"; }
+summary span { margin-left: auto; font-weight: 400; font-size: 14px; color: var(--dim); text-align: right; }
+.in { padding-bottom: 18px; }
+.in p, .in ol { margin: 0 0 12px; }
+.in ol { padding-left: 1.5em; }
+.note { font-size: 14px; color: var(--dim); }
+a { color: inherit; }
+button, .btn { display: inline-flex; align-items: center; min-height: 46px; padding: 8px 20px; border: 0; border-radius: 6px; background: var(--ink); color: var(--bg); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+output { display: block; margin-top: 8px; font-size: 15px; }
+output.bad { color: var(--bad); font-weight: 600; }
+.field { display: flex; align-items: center; gap: 10px; }
+input { width: 110px; min-height: 46px; padding: 6px 12px; border: 1px solid var(--dim); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 18px; text-align: right; }
+svg { display: block; width: 100%; max-width: 440px; margin-bottom: 10px; }
+svg text { font-size: 12px; fill: currentColor; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 6px 0; text-align: left; font-weight: 400; border-top: 1px solid var(--line); }
+td { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+th small { display: block; color: var(--dim); font-size: 13px; }
+
+@media (max-width: 800px) {
+  #views, #more-info { grid-template-columns: minmax(0, 1fr); }
+  #views { margin-inline: -16px; gap: 4px; }
+  figcaption { padding-inline: 16px; }
+  #steps { font-size: 13px; }
+  .pic { border-radius: 0; }
+  #space { flex: none; height: 260px; }
+}
+.news { color: var(--warn) !important; font-weight: 700; }
+</style>
+
+<h1 class="sr">FBT フルボディトラッキング</h1>
+<div id="band" data-tone="busy">
+  <div class="wide">
+    <div role="status"><p id="what">Jetsonに接続しています</p><p id="act">お待ちください</p><p id="more"></p></div>
+    <progress id="bar" max="1" value="0" aria-label="進み具合" hidden></progress>
+    <button id="how" hidden>ドライバの入れ方</button>
+  </div>
+</div>
+
+<main class="wide">
+  <ol id="steps"><li>カメラ</li><li>SteamVR</li><li>全身</li><li>HMD</li><li>カメラ位置</li></ol>
+
+  <div id="views">
+    <figure>
+      <div class="pic" id="cam"><canvas id="over" role="img" aria-label="カメラの映像と骨格"></canvas><div id="none">映像を待っています</div></div>
+      <figcaption id="frame"></figcaption>
+    </figure>
+    <figure id="space3d">
+      <div class="pic" id="space"><canvas id="room" role="img" tabindex="0" aria-label="3D表示。矢印キーで回転"></canvas></div>
+      <figcaption>ドラッグで回転</figcaption>
+    </figure>
+  </div>
+
+  <div id="more-info">
+    <div>
+      <details id="d-place">
+        <summary>カメラの置き方<span id="v-place"></span></summary>
+        <div class="in">
+          <svg viewBox="0 0 330 192" role="img" aria-label="高さ1.8〜2.2 mから、25〜35°下に向けて置く">
+            <path d="M40 30L330 55V170H138Z" fill="#3b82f6" opacity=".16"/>
+            <path d="M0 170H330" stroke="currentColor" stroke-width="2"/>
+            <path d="M12 16V44M8 16h8M8 44h8" stroke="currentColor" fill="none"/>
+            <g fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M230 76V114L222 142V167H215M230 114L238 142V167H231M230 80L216 100L208 116M230 80L244 100L240 118"/><circle cx="230" cy="60" r="8" fill="currentColor"/></g>
+            <g transform="translate(40 30) rotate(30)" fill="currentColor"><path d="M-12-7H6V7H-12ZM6-4L12-7V7L6 4Z"/></g>
+            <g id="here" fill="none" stroke="#e8590c" stroke-width="2" hidden><path d="M-12-7H6V7H-12ZM6-4L12-7V7L6 4Z"/><path d="M14 0H60" stroke-dasharray="4 4"/></g>
+            <text x="58" y="18">高さ 1.8〜2.2 m、下向き 25〜35°</text>
+            <text x="222" y="186">足の下に余裕</text>
+          </svg>
+          <p>高い所から見下ろすと、足の前後がわかりやすくなります。足もとに余裕を残し、できれば頭も入れてください。</p>
+          <p id="now-place"></p>
+        </div>
+      </details>
+      <details id="d-again">
+        <summary>カメラの位置を探し直す<span id="v-again"></span></summary>
+        <div class="in">
+          <p>カメラが動いたときは自動で探し直します。体の位置がずれたままのときに押してください。</p>
+          <button id="again">探し直す</button><output id="o-again"></output>
+        </div>
+      </details>
+      <details id="d-tall">
+        <summary>身長<span id="v-tall"></span></summary>
+        <form class="in" id="f-tall" novalidate>
+          <div class="field"><label for="tall">身長</label><input id="tall" inputmode="decimal" autocomplete="off"> cm <button>保存</button></div>
+          <output id="o-tall"></output>
+        </form>
+      </details>
+    </div>
+    <div>
+      <details id="d-elbows">
+        <summary>肘のトラッカー<span id="v-elbows"></span></summary>
+        <div class="in">
+          <p>腕は動きが速く、肘が遅れて曲がって見えることがあります。必要なときだけオンにしてください。</p>
+          <button id="elbows"></button><output id="o-elbows"></output>
+          <p class="note" style="margin-top:12px">切り替えたら、SteamVRを再起動してVRChatのキャリブレーションをやり直してください。</p>
+        </div>
+      </details>
+      <details id="d-driver">
+        <summary>SteamVRドライバ<span id="v-driver"></span></summary>
+        <div class="in">
+          <ol><li>Windows PCでダウンロードする</li><li>SteamVRを終了する</li><li>zipを右クリックして「すべて展開」</li><li>install.bat を実行する</li><li>SteamVRを起動する</li></ol>
+          <p id="v-both"></p>
+          <a class="btn" id="zip" href="/fbt-driver.zip" download>ダウンロード</a><output id="o-zip"></output>
+          <p class="note" style="margin-top:12px">接続先は書き込み済みです。JetsonのIPアドレスが変わったら入れ直してください。</p>
+        </div>
+      </details>
+      <details id="d-lens">
+        <summary>レンズ校正<span id="v-lens"></span></summary>
+        <div class="in">
+          <p>レンズごとに1回だけ。ズームやピントのリングを回したら、やり直してください。</p>
+          <ol><li>スマホかタブレットで <a id="board" href="/board" target="_blank"></a> を開き、全画面にする<div class="note" id="usb" hidden>このアドレスはUSBでつないだPC専用です。スマホで開くには、Jetson側を --lan で起動し、JetsonのLANアドレスを使ってください。</div></li><li>この画面を見える所に置いて、開始を押す</li><li>映像に出る枠に模様を重ねて止める。自動で撮って次へ進む</li></ol>
+          <button id="go">校正を始める</button><output id="o-lens"></output>
+          <form id="f-fov" hidden novalidate style="margin-top:16px">
+            <p class="note">校正しない場合だけ、カメラの水平画角を入れます。</p>
+            <div class="field"><label for="fov">水平画角</label><input id="fov" inputmode="decimal" autocomplete="off"> ° <button>保存</button></div>
+            <output id="o-fov"></output>
+          </form>
+        </div>
+      </details>
+      <details id="d-nums">
+        <summary>くわしい数値<span id="v-nums"></span></summary>
+        <div class="in"><table id="nums"></table></div>
+      </details>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const put = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const AMBER = "#ffc93c", GREEN = "#5fd08a", BLUE = "#6cc5ff", ORANGE = "#ff9a6c";
+
+let s = null;          // latest state from the server
+let img = null;        // the picture that belongs to it
+let heard = 0;         // when the server last sent anything
+let fresh = 0;         // when it last sent a state
+let conf = null;       // /settings
+let offered = "";      // version of the driver this server hands out
+let guide = null;      // lens calibration status while it runs
+let lens = null;       // whether a lens calibration exists
+let verdict = null;    // [ok, message, until]: outcome of a calibration that just ended
+
+// ---------------------------------------------------------------- What to tell the user
+
+// [tone, state, action, detail, step it belongs to]. U+200B marks where a line may break.
+const SAY = {
+  start: ["busy", "Jetsonに接続しています", "お待ちください", ""],
+  link: ["bad", "Jetsonと通信できません", "電源とケーブルを\u200b確認してください", "直ると自動でつながります。"],
+  wait: ["busy", "映像を待っています", "お待ちください", "長く続くときは、Jetson側のプログラムを確認してください。", 0],
+  camera: ["bad", "カメラが見つかりません", "USBカメラを\u200b挿してください", "挿すと自動で始まります。", 0],
+  driver: ["act", "SteamVRとつながっていません", "SteamVRを\u200b起動してください", "", 1],
+  nobody: ["act", "誰も映っていません", "カメラの前に\u200b立ってください", "", 2],
+  feet: ["act", "足が画面の下に切れています", "カメラから\u200b離れてください", "カメラをもっと下に向けても直ります。", 2],
+  hidden: ["act", "足が見えません", "足が映る所に\u200b立ってください", "物の陰になっていないか、暗すぎないかも確認してください。", 2],
+  hmd: ["act", "HMDを認識していません", "HMDを\u200b被ってください", "", 3],
+  find: ["busy", "カメラの位置を探しています", "歩き回って\u200bください", "HMDを被ったまま、前後左右に動きます。", 4],
+  findhead: ["act", "頭が映っていません", "下がるか、\u200bしゃがんでください", "カメラの位置を探すには、頭が映る必要があります。", 4],
+  again: ["busy", "カメラの位置を探し直しています", "そのまま\u200b動いてください", "トラッキングは続いています。", 4],
+  againhead: ["act", "探し直すには、頭が映る必要があります", "下がるか、\u200bしゃがんでください", "トラッキングは続いています。", 4],
+  dark: ["act", "カメラの映像が遅くなっています", "部屋を\u200b明るくしてください", "暗いと、映像のコマ数が落ちるカメラがあります。"],
+  slow: ["act", "Jetsonの処理が遅れています", "Jetsonの熱と負荷を\u200b確認してください", ""],
+  ok: ["ok", "準備完了", "トラッキング中", ""],
+};
+const NOW = new Set(["link", "camera", "wait"]);          // shown without delay
+const LAZY = new Set(["feet", "hidden", "dark", "slow"]); // often gone again in a moment
+
+const someone = () => !!s?.p?.length;
+const headCut = () => s.eyes === false;
+const placed = () => s.aligned || s.residual_mm > 0;      // a position is in use
+
+/** Space below the feet as a share of the picture height; null without a person. */
+function footroom() {
+  const v = (s?.k || []).slice(15, 23).filter(q => q[2] > .3).map(q => q[1]);
+  return v.length ? 1 - Math.max(...v) / s.h : null;
+}
+
+function feetState() {
+  const room = footroom();
+  if (room !== null && room < .01) return "feet";
+  if (s.p[15] && s.p[16]) return null;
+  return [15, 16].some(i => !s.p[i] && s.k[i]?.[1] > s.h * .95) ? "feet" : "hidden";
+}
+
+function judge(now) {
+  if (!heard) return now > 5000 ? "link" : "start";
+  if (now - heard > 6000) return "link";
+  if (!s || now - fresh > 5000) return "wait";
+  if (s.error) return "camera";
+  if (!s.driver) return "driver";
+  if (!someone()) return "nobody";
+  const feet = feetState();
+  if (!s.hmd) return feet || "hmd";
+  if (!s.aligned) return (placed() ? "again" : "find") + (headCut() ? "head" : "");
+  if (feet) return feet;
+  if (s.fps < 20) return s.ms && 1000 / s.ms > 1.5 * s.fps ? "dark" : "slow";
+  return "ok";
+}
+
+let shown = "start", next = null, since = 0;
+/** Changes the message only once a new state has lasted, so that it can be read. */
+function settle(now) {
+  const key = judge(now);
+  if (key === shown) { next = null; return; }
+  if (key !== next) { next = key; since = now; }
+  const wait = NOW.has(key) || shown === "start" ? 0 : LAZY.has(key) ? 2000 : shown === "ok" ? 1200 : 600;
+  if (now - since < wait) return;
+  // The user wears the HMD by now and cannot see this page.
+  if (shown.startsWith("find") && key === "ok") beep(1320, .5);
+  if (key === "ok" || shown === "link") loadSettings();
+  shown = key;
+  next = null;
+}
+
+function band(tone, what, act, more, progress) {
+  const b = $("band");
+  b.dataset.tone = tone;
+  b.classList.toggle("long", !!guide || act.length > 20);
+  put("what", what); put("act", act); put("more", more);
+  $("bar").hidden = progress == null;
+  if (progress != null) $("bar").value = progress;
+}
+
+function tell() {
+  const now = performance.now();
+  settle(now);
+  if (shown === "link") guide = null;
+  const live = s && !s.error && !["link", "wait", "start"].includes(shown);
+  if (guide) {
+    const n = guide.need ? `${guide.n || 0} / ${guide.need} 枚` : "";
+    band(guide.step === "hold" ? "hold" : "busy", "レンズ校正中 " + n, guide.msg || "", "", guide.need ? (guide.n || 0) / guide.need : null);
+  } else if (verdict && now < verdict[2]) {
+    band(verdict[0] ? "ok" : "act", "レンズ校正", verdict[1], verdict[0] ? "続けて、カメラの位置を探し直します。" : "");
+  } else {
+    const [tone, what, act, more] = SAY[shown], finding = /^(find|again)/.test(shown);
+    band(tone, what, act, more, finding ? s?.progress || 0 : null);
+  }
+  $("how").hidden = !!guide || shown !== "driver";
+  document.body.classList.toggle("cal", !!guide);
+
+  const step = SAY[shown][4];
+  const done = shown === "ok" ? [1, 1, 1, 1, 1] : live ? [true, s.driver, someone() && !feetState(), s.hmd, s.aligned] : [];
+  [...$("steps").children].forEach((li, i) => { li.className = i === step ? "now" : done[i] ? "ok" : ""; });
+
+  framing(live);
+  $("views").classList.toggle("old", shown === "link" || shown === "wait");
+  drivers(live);
+  put("v-again", live && s.hmd && !s.aligned ? `探しています ${Math.round((s.progress || 0) * 100)}%` : "");
+  put("v-nums", live ? `${Math.round(s.fps)} fps` : "");
+  if ($("d-nums").open) numbers(live);
+}
+
+/** Compares the driver on the PC with the one offered here. */
+function drivers(live) {
+  const on = live && s.driver && s.driver_version, old = on && offered && on !== offered;
+  put("v-driver", !live ? "" : !s.driver ? "未接続" : old ? `v${on}・更新あり` : `v${on}`);
+  $("v-driver").classList.toggle("news", !!old);
+  put("v-both", !offered ? "" : `配布中: v${offered}` + (!on ? "" : old ? `。PCに入っているのは v${on} です。入れ直してください。` : "。PCも同じ版です。"));
+  put("zip", offered ? `v${offered} をダウンロード` : "ダウンロード");
+}
+
+let room4feet = null;
+/** Hints on where the camera points, at the edge of the picture that they are about. */
+function framing(live) {
+  const on = live && someone() && !guide, f = on ? footroom() : null;
+  room4feet = f === null ? null : room4feet === null ? f : room4feet + .25 * (f - room4feet);
+  // While all is well only feet that are really cut off matter; before that there is time to aim.
+  const least = shown === "ok" ? .005 : .035;
+  const low = room4feet !== null && room4feet < least + ($("cam").classList.contains("low") ? .008 : 0);
+  const high = on && headCut() && !s.aligned;   // harmless once the position is known
+  $("cam").classList.toggle("low", low);
+  $("cam").classList.toggle("high", high);
+  const hints = [];
+  if (low) hints.push(room4feet < .01 ? "↓ 足が切れています" : "↓ 足の下の余裕が少なめです");
+  if (high) hints.push("↑ 頭が切れています");
+  const cap = $("frame"), text = hints.join(" ") || (guide ? "塗った枠が目標、青い破線が今の模様" : img ? "青は左、橙は右。点線は見失っている部分" : "");
+  if (cap.textContent === text) return;
+  cap.textContent = "";
+  cap.append(hints.length ? Object.assign(document.createElement("b"), { textContent: text }) : text);
+}
+
+function numbers(live) {
+  const v = (x, unit, digits = 0) => live && x != null ? `${(+x).toFixed(digits)} ${unit}` : "—";
+  const rows = [
+    ["処理速度", "", v(s?.fps, "fps", 1)],
+    ["推論時間", "1コマの骨格推定", v(s?.ms, "ms", 1)],
+    ["カメラの遅れ", "動いてから映像が届くまで", placed_(live) ? v(s.lag_ms, "ms") : "—"],
+    ["カメラ位置の誤差", "足もとでの見積もり", placed_(live) ? v(s.residual_mm, "mm") : "—"],
+    ["通信の途切れ", "PCからの最近の最長", live && s.driver ? v(s.hmd_gap_ms, "ms") : "—"],
+    ["カメラの高さ", "自動で測定", found() ? `${conf.cam_height.toFixed(2)} m` : "—"],
+    ["カメラの傾き", "下向きが正", found() ? `${conf.cam_pitch.toFixed(1)}°` : "—"],
+  ];
+  const t = $("nums");
+  if (!t.rows.length) for (const [name, note] of rows) {
+    const r = t.insertRow(), th = document.createElement("th");
+    th.scope = "row";
+    th.append(name, Object.assign(document.createElement("small"), { textContent: note }));
+    r.append(th, document.createElement("td"));
+  }
+  rows.forEach((r, i) => { t.rows[i].cells[1].textContent = r[2]; });
+}
+const placed_ = live => live && placed();
+
+setInterval(() => { if (!document.hidden) tell(); }, 250);
+
+// ---------------------------------------------------------------- Stream
+
+let abort = null, packet = null;
+/** Records of [u32 length][json][u32 length][jpeg]; empty ones only show that the line is up. */
+async function stream(signal) {
+  const res = await fetch("/frames", { signal });
+  if (!res.ok) throw Error(res.status);
+  const rd = res.body.getReader();
+  let buf = new Uint8Array(0);
+  const take = async n => {
+    const parts = [buf];
+    let have = buf.length;
+    while (have < n) {
+      const { done, value } = await rd.read();
+      if (done) throw Error("closed");
+      heard = performance.now();
+      parts.push(value);
+      have += value.length;
+    }
+    const all = parts.length > 1 ? new Uint8Array(have) : buf;
+    if (parts.length > 1) { let at = 0; for (const p of parts) { all.set(p, at); at += p.length; } }
+    buf = all.subarray(n);
+    return all.subarray(0, n);
+  };
+  const part = async () => { const b = await take(4); return take(new DataView(b.buffer, b.byteOffset, 4).getUint32(0, true)); };
+  for (;;) {
+    const json = await part(), jpg = await part();
+    if (!json.length) continue;
+    fresh = performance.now();
+    packet = { json, jpg };   // an older one that was not drawn yet is dropped undecoded
+    wake();
+  }
+}
+
+(async () => {
+  for (;;) {
+    // A hidden page must not keep the Jetson encoding pictures.
+    while (document.hidden) await new Promise(r => document.addEventListener("visibilitychange", r, { once: true }));
+    abort = new AbortController();
+    try { await stream(abort.signal); } catch {}
+    abort.abort();
+    if (!document.hidden) await new Promise(r => setTimeout(r, 1000));
+  }
+})();
+// The server sends something every 2 s, so silence means a dead line that fetch would never notice.
+let tried = 0;
+setInterval(() => {
+  const now = performance.now();
+  if (!document.hidden && now - Math.max(heard, tried) > 6000) { tried = now; abort?.abort(); }
+}, 1000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return abort?.abort();
+  heard = fresh = tried = performance.now();   // give the new connection its time
+});
+
+// ---------------------------------------------------------------- Drawing: on new data only, at most 30 fps
+
+let asked = 0, painted = 0, decoding = false, dirty = false;
+function wake() { if (!asked && !document.hidden) asked = requestAnimationFrame(frame); }
+function redraw() { dirty = true; wake(); }
+
+function frame(t) {
+  asked = 0;
+  if (decoding) return;
+  if (t - painted < 30) return wake();
+  painted = t;
+  if (packet) return void show();
+  if (dirty) { dirty = false; paint(); }
+}
+
+async function show() {
+  const { json, jpg } = packet;
+  packet = null;
+  decoding = true;
+  try {
+    const t = JSON.parse(new TextDecoder().decode(json));
+    if (jpg.length) {
+      const b = await createImageBitmap(new Blob([jpg], { type: "image/jpeg" }));
+      img?.close();
+      img = b;
+    } else if (t.error) { img?.close(); img = null; }
+    s = t;
+  } catch (e) { console.warn("bad frame", e); }
+  decoding = dirty = false;
+  paint();
+  if (packet) wake();
+}
+
+const css = {};
+function theme() { const c = getComputedStyle(document.documentElement); for (const k of ["line", "dim", "ink", "l", "r"]) css[k] = c.getPropertyValue("--" + k).trim(); redraw(); }
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", theme);
+const sizes = new ResizeObserver(redraw);
+for (const id of ["over", "room"]) sizes.observe($(id));
+
+function clear(c) {
+  const r = Math.min(devicePixelRatio || 1, 2), w = Math.round(c.clientWidth * r), h = Math.round(c.clientHeight * r);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const g = c.getContext("2d");
+  g.clearRect(0, 0, w, h);
+  g.lineCap = "round";
+  return [g, w, h, r];
+}
+
+const BONES = [[5, 6], [5, 7], [7, 9], [6, 8], [8, 10], [5, 11], [6, 12], [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
+  [15, 17], [15, 19], [16, 20], [16, 22], [0, 1], [0, 2], [1, 3], [2, 4]];
+const HANDS = [91, 112].flatMap(b => [0, 1, 2, 3, 4].flatMap(f => [0, 1, 2, 3].map(j => [b + (j ? f * 4 + j : 0), b + f * 4 + j + 1])));
+const LEFT = new Set([5, 7, 9, 11, 13, 15, 17, 19]);
+const side = (a, b) => LEFT.has(a) && LEFT.has(b) ? BLUE : LEFT.has(a) || LEFT.has(b) ? null : ORANGE;
+
+/** Strokes many segments; `layers` are [colour, width, dash], drawn on top of each other. */
+function lines(g, segs, ...layers) {
+  if (!segs.length) return;
+  g.beginPath();
+  for (const [a, b] of segs) { g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); }
+  for (const [colour, width, dash] of layers) { g.strokeStyle = colour; g.lineWidth = width; g.setLineDash(dash || []); g.stroke(); }
+  g.setLineDash([]);
+}
+
+function paint() {
+  $("none").hidden = !!img;
+  put("none", s?.error ? "映像なし" : "映像を待っています");
+  paintCamera();
+  if (!guide) paintRoom();
+}
+
+function paintCamera() {
+  const [g, w, h, r] = clear($("over"));
+  if (!s?.w) return;
+  const z = Math.min(w / s.w, h / s.h), W = s.w * z, H = s.h * z, x = (w - W) / 2, y = (h - H) / 2;
+  if (guide) {
+    // Mirrored, so that moving the board feels natural.
+    g.save(); g.translate(w, 0); g.scale(-1, 1);
+    if (img) g.drawImage(img, x, y, W, H);
+    g.restore();
+    return aim(g, r, q => [w - x - q[0] * W, y + q[1] * H], w, h);
+  }
+  if (img) g.drawImage(img, x, y, W, H);
+  const at = i => [x + s.k[i][0] * z, y + s.k[i][1] * z];
+  const sees = (i, min) => s.k[i]?.[2] >= min;
+  const groups = new Map([[BLUE, []], [null, []], [ORANGE, []]]), lost = [];
+  for (const [a, b] of BONES) {
+    if (!sees(a, .15) || !sees(b, .15)) continue;
+    (s.p[a] && s.p[b] ? groups.get(side(a, b)) : lost).push([at(a), at(b)]);
+  }
+  lines(g, HANDS.filter(b => b.every(i => sees(i, .35))).map(b => b.map(at)), ["#ffd866", r]);
+  lines(g, lost, ["#000a", 4 * r], ["#d5dadd", 2 * r, [2 * r, 6 * r]]);
+  for (const [colour, segs] of groups) lines(g, segs, ["#0007", 6 * r], [colour || "#fff", 3.5 * r]);
+}
+
+/** Lens calibration: the outline to match, and the board as detected. */
+function aim(g, r, at, w, h) {
+  const t = guide;
+  const mid = q => [0, 1].map(i => q.reduce((a, p) => a + p[i], 0) / 4);
+  const outline = q => { g.beginPath(); q.forEach(p => g.lineTo(...p)); g.closePath(); };
+  if (performance.now() < flash) { g.fillStyle = GREEN + "55"; g.fillRect(0, 0, w, h); }
+  if (!t.target) return;
+  const T = t.target.map(at), colour = t.step === "hold" ? GREEN : AMBER;
+  outline(T);
+  g.fillStyle = colour + "30"; g.fill();
+  g.strokeStyle = "#000a"; g.lineWidth = 7 * r; g.stroke();
+  g.strokeStyle = colour; g.lineWidth = 3 * r; g.stroke();
+  if (t.near != null) {
+    // The edge that has to be nearer to the camera.
+    const a = T[t.near], b = T[(t.near + 1) % 4], m = mid(T), e = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    lines(g, [[a, b]], [colour, 11 * r]);
+    g.font = `700 ${22 * r}px system-ui, sans-serif`;
+    g.textAlign = "center"; g.textBaseline = "middle"; g.lineWidth = 5 * r; g.strokeStyle = "#000c";
+    for (const [text, k, fill] of [["手前", .68, "#fff"], ["奥", -.68, "#cfd6da"]]) {
+      const X = m[0] + (e[0] - m[0]) * k, Y = m[1] + (e[1] - m[1]) * k;
+      g.strokeText(text, X, Y); g.fillStyle = fill; g.fillText(text, X, Y);
+    }
+  }
+  if (!t.seen) return;
+  const S = t.seen.map(at);
+  outline(S);
+  g.setLineDash([8 * r, 6 * r]); g.strokeStyle = BLUE; g.lineWidth = 3 * r; g.stroke(); g.setLineDash([]);
+  if (t.step === "move") {
+    const a = mid(S), b = mid(T), k = Math.atan2(b[1] - a[1], b[0] - a[0]);
+    const tip = d => [b[0] + 22 * r * Math.cos(k + d), b[1] + 22 * r * Math.sin(k + d)];
+    lines(g, [[a, b], [b, tip(2.6)], [b, tip(-2.6)]], ["#000a", 11 * r], ["#fff", 5 * r]);
+  }
+}
+
+let yaw = .6, tilt = .15, centre = null, centred = 0;
+const ghosts = [];   // where a joint was last tracked, relative to the hips
+function paintRoom() {
+  const [g, w, h, r] = clear($("room")), P = s?.p || [], now = performance.now();
+  const hip = P[11] && P[12] ? P[11].map((v, i) => (v + P[12][i]) / 2) : P.find(Boolean);
+  // Follow the hips slowly; centring on every frame would shake the whole view with the noise.
+  if (hip) {
+    const far = !centre || Math.hypot(hip[0] - centre[0], hip[2] - centre[2]) > 1.5;
+    const k = far ? 1 : 1 - Math.exp(-(now - centred) / 1500);
+    centre = far ? hip : centre.map((c, i) => c + (hip[i] - c) * k);
+  }
+  centred = now;
+  const m = centre || [0, 1, 0], z = Math.min(h / 2.5, w / 1.9);
+  const [cy, sy, ct, st] = [Math.cos(yaw), Math.sin(yaw), Math.cos(tilt), Math.sin(tilt)];
+  const at = p => {
+    const x = p[0] - m[0], q = p[2] - m[2];
+    return [w / 2 + (x * cy - q * sy) * -z, h * .88 - (p[1] * ct - (x * sy + q * cy) * st) * z];
+  };
+  const floor = [];
+  for (let i = -2; i <= 2; i += .5) {
+    floor.push([at([m[0] + i, 0, m[2] - 2]), at([m[0] + i, 0, m[2] + 2])], [at([m[0] - 2, 0, m[2] + i]), at([m[0] + 2, 0, m[2] + i])]);
+  }
+  lines(g, floor, [css.line, r]);
+  if (!hip) return;
+  for (let i = 0; i < 23; i++) if (P[i]) ghosts[i] = P[i].map((v, j) => v - hip[j]);
+  const place = i => P[i] || ghosts[i]?.map((v, j) => v + hip[j]);
+  for (const [a, b] of BONES) {
+    const p = place(a), q = place(b);
+    if (!p || !q) continue;
+    const colour = { [BLUE]: css.l, [ORANGE]: css.r }[side(a, b)] || css.ink;
+    lines(g, [[at(p), at(q)]], P[a] && P[b] ? [colour, 4 * r] : [css.dim, 2 * r, [2 * r, 6 * r]]);
+  }
+}
+
+{
+  const c = $("room");
+  let from = null;
+  const turn = (x, y) => { yaw += x; tilt = Math.max(0, Math.min(1.4, tilt + y)); redraw(); };
+  c.onpointerdown = e => { from = [e.clientX, e.clientY]; c.setPointerCapture(e.pointerId); };
+  c.onpointermove = e => { if (from) { turn((e.clientX - from[0]) * .01, (e.clientY - from[1]) * .01); from = [e.clientX, e.clientY]; } };
+  c.onpointerup = c.onpointercancel = () => { from = null; };
+  c.onkeydown = e => {
+    const d = { ArrowLeft: [-.15, 0], ArrowRight: [.15, 0], ArrowUp: [0, -.1], ArrowDown: [0, .1] }[e.key];
+    if (d) { e.preventDefault(); turn(...d); }
+  };
+}
+
+// ---------------------------------------------------------------- Settings and rare tasks
+
+function say(id, text, bad = false) { $(id).textContent = text; $(id).classList.toggle("bad", bad); }
+const FAILED = "Jetsonに送れませんでした。もう一度試してください。";
+
+async function call(path, body) {
+  const post = body === undefined ? {} : { method: "POST", headers: { "X-Fbt": "1" }, body };
+  const r = await fetch(path, { ...post, signal: AbortSignal.timeout(5000) });
+  if (!r.ok) throw Error(`${path}: ${r.status}`);
+  return r;
+}
+
+/** Whether height and tilt were measured since the start; until then they may be out of date. */
+const found = () => conf && s && !s.error && placed();
+const near = (a, b) => Math.abs(a - b) < .006;
+
+function useSettings(j) {
+  conf = j;
+  const cm = +(j.user_height * 100).toFixed(1), h = j.cam_height, p = j.cam_pitch;
+  if (document.activeElement !== $("tall")) $("tall").value = cm;
+  if (document.activeElement !== $("fov")) $("fov").value = +j.hfov.toFixed(1);
+  put("v-tall", cm + " cm");
+  put("v-elbows", j.elbows ? "オン" : "オフ");
+  put("elbows", j.elbows ? "オフにする" : "オンにする");
+  $("here").toggleAttribute("hidden", !found());
+  if (!found()) return put("now-place", "今の高さと傾きは、HMDを被って歩くと自動でわかります。");
+  $("here").setAttribute("transform", `translate(40 ${170 - 70 * h}) rotate(${p})`);
+  put("v-place", `今 ${h.toFixed(1)} m・${Math.round(p)}°`);
+  const tips = [h > 2.4 && "低く", p > 42 && "上向きに"].filter(Boolean);
+  put("now-place", `今は高さ ${h.toFixed(1)} m、下向き ${Math.round(p)}°(図の橙色)。` + (tips.length ? `もう少し${tips.join("、")}すると、精度が上がります。` : "ちょうどよい位置です。"));
+}
+async function loadSettings() {
+  try { useSettings(await (await call("/settings")).json()); } catch {}
+  try { offered = await (await call("/driver-version")).text(); } catch {}
+}
+
+/** A form with one number. The server ignores values out of range, so its answer is checked. */
+function number(form, input, out, key, lo, hi, unit, toServer) {
+  $(form).onsubmit = async e => {
+    e.preventDefault();
+    const typed = $(input).value.normalize("NFKC").replace(",", ".").trim();
+    let v = typed ? +typed : NaN;
+    if (key === "user_height" && v > 0 && v < 3) v *= 100;   // typed in metres
+    if (!(v >= lo && v <= hi)) return say(out, `${lo}〜${hi} ${unit} の数字を入れてください。`, true);
+    try {
+      const j = await (await call("/settings", `${key}=${toServer(v)}`)).json();
+      $(input).blur();
+      useSettings(j);
+      near(j[key], toServer(v)) ? say(out, "保存しました。") : say(out, "保存できませんでした。", true);
+    } catch { say(out, FAILED, true); }
+  };
+  $(input).oninput = () => say(out, "");
+}
+number("f-tall", "tall", "o-tall", "user_height", 100, 230, "cm", v => +(v / 100).toFixed(4));
+number("f-fov", "fov", "o-fov", "hfov", 30, 150, "°", v => v);
+
+$("elbows").onclick = async () => {
+  try {
+    const want = conf?.elbows ? 0 : 1;
+    const j = await (await call("/settings", `elbows=${want}`)).json();
+    useSettings(j);
+    j.elbows === want ? say("o-elbows", "保存しました。") : say("o-elbows", "保存できませんでした。", true);
+  } catch { say("o-elbows", FAILED, true); }
+};
+
+$("again").onclick = async () => {
+  try { await call("/realign", ""); say("o-again", "探し直します。HMDを被って歩いてください。"); }
+  catch { say("o-again", FAILED, true); }
+};
+
+$("how").onclick = () => {
+  $("d-driver").open = true;
+  $("d-driver").scrollIntoView({ behavior: calm.matches ? "auto" : "smooth" });
+  $("d-driver").firstElementChild.focus({ preventScroll: true });
+};
+
+$("zip").onclick = async e => {
+  // Fetched here, so that a missing zip gives a message instead of leaving the page.
+  e.preventDefault();
+  say("o-zip", "ダウンロードしています");
+  try {
+    const r = await fetch(e.target.href);
+    if (r.status === 404) return say("o-zip", "ドライバがまだ作られていません。Jetsonで driver/build.sh を実行してください。", true);
+    if (!r.ok) throw Error(r.status);
+    const url = URL.createObjectURL(await r.blob());
+    Object.assign(document.createElement("a"), { href: url, download: `fbt-driver${offered && "-" + offered}.zip` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    say("o-zip", "ダウンロードしました。");
+  } catch { say("o-zip", "ダウンロードできませんでした。もう一度試してください。", true); }
+};
+
+// ---------------------------------------------------------------- Lens calibration
+
+let snd = null, flash = 0, shots = 0, poll = 0;
+// Browsers allow sound only after the user has touched the page.
+addEventListener("pointerdown", () => { try { snd ??= new AudioContext(); snd.resume(); } catch {} });
+function beep(freq, len) {
+  if (!snd) return;
+  const o = snd.createOscillator(), v = snd.createGain(), t = snd.currentTime;
+  o.frequency.value = freq;
+  v.gain.setValueAtTime(.15, t);
+  v.gain.exponentialRampToValueAtTime(.001, t + len);
+  o.connect(v).connect(snd.destination);
+  o.start(); o.stop(t + len);
+}
+
+function calibration(c) {
+  const t = c.status, was = guide, on = t.state === "collecting" || t.state === "computing";
+  lens = c.lens;
+  guide = on ? t : null;
+  if (on && !was) { scrollTo(0, 0); shots = t.n || 0; }
+  if (on && t.n > shots) {
+    shots = t.n;
+    beep(880, .15);
+    if (!calm.matches) { flash = performance.now() + 250; setTimeout(redraw, 260); }
+  }
+  const bad = t.state === "failed", result = t.state === "done" ? `校正できました。水平画角 ${t.hfov ?? "?"}°、誤差 ${t.rms} px` : bad ? t.msg : "";
+  if (was && !on) {
+    beep(bad ? 220 : 1320, .6);
+    verdict = [!bad, bad ? t.msg : "校正できました", performance.now() + 10000];
+    $("d-lens").open = true;
+    loadSettings();
+  }
+  if (!on) say("o-lens", result, bad);
+  put("v-lens", on ? "校正中" : lens ? "校正済み" : "まだ");
+  put("go", on ? "校正中" : lens ? "校正をやり直す" : "校正を始める");
+  $("go").disabled = on;
+  $("f-fov").hidden = lens;
+  if (on || was) { tell(); redraw(); }
+}
+
+async function watch() {
+  clearTimeout(poll);
+  try { if (guide || !document.hidden) calibration(await (await call("/calibration")).json()); } catch {}
+  clearTimeout(poll);
+  poll = setTimeout(watch, guide ? 150 : 3000);
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  verdict = null;
+  try { await call("/calibrate", ""); watch(); }
+  catch { say("o-lens", FAILED, true); $("go").disabled = false; }
+};
+
+$("board").textContent = location.host + "/board";
+$("usb").hidden = !["192.168.55.1", "localhost", "127.0.0.1"].includes(location.hostname);
+theme();
+loadSettings();
+watch();
+</script>
+</html>

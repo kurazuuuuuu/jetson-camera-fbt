@@ -1,0 +1,7 @@
+{
+  "driver_fbt": {
+    "enable": true,
+    "port": 39600,
+    "host": "192.168.55.1"                                                                                                                        
+  }
+}

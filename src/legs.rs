@@ -1,0 +1,845 @@
+//! Body pose from 2D keypoints and the HMD's true position. The network's depth is not used: on
+//! legs it is mostly noise. Depth follows from the distance of the head, the lengths of the bones,
+//! the floor, and from how little it can change between two frames.
+//!
+//! Known limit: seen by one camera, a foot lifted slightly looks the same as one set further
+//! back. Feet that could be standing are taken to be standing.
+use crate::filter::{Gate, OneEuro};
+use crate::solve::{cross, norm, sub, V3};
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn mul(a: V3, k: f32) -> V3 {
+    a.map(|v| v * k)
+}
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// As shares of the stature (Drillis & Contini).
+const BONES: [(usize, usize, f32); 12] = [
+    (0, 2, 0.186),
+    (1, 3, 0.186),
+    (2, 4, 0.146),
+    (3, 5, 0.146),
+    (6, 8, 0.245),
+    (7, 9, 0.245),
+    (8, 10, 0.246),
+    (9, 11, 0.246),
+    (0, 6, 0.288),
+    (1, 7, 0.288),
+    (0, 1, 0.21),
+    (6, 7, 0.11),
+];
+const FOOT: [(usize, usize, f32); 3] = [(0, 1, 0.045), (0, 2, 0.125), (1, 2, 0.120)];
+const FOOT_ANKLE: [f32; 3] = [0.105, 0.095, 0.055];
+const FOOT_H: [f32; 3] = [0.012, 0.012, 0.020];
+const ANKLE_H: f32 = 0.045;
+
+/// Keypoints below this confidence hardly count.
+const THR: f32 = 0.35;
+/// One-Euro filter on the pixels, taken as metres at 2 m.
+const MIN_CUTOFF: f32 = 3.0;
+const BETA: f32 = 3.0;
+/// Pixel noise at full confidence.
+const PX: f32 = 2.0;
+/// Bone length, m.
+const BONE: f32 = 0.02;
+/// Shoulders behind the HMD, m, when looking ahead, and how much further when looking down:
+/// the HMD then swings out in front of the neck. NECK is how much that varies.
+const NECK_BACK: f32 = 0.13;
+const NECK_DOWN: f32 = 0.11;
+const NECK: f32 = 0.05;
+/// Distance from the HMD to the middle of the shoulders, as a share of the stature.
+const HEAD: f32 = 0.143;
+/// Hips in front of or behind the shoulders, m, and how much more per m of ducking.
+const LEAN: f32 = 0.05;
+const LEAN_DUCK: f32 = 0.6;
+/// Height of a standing person's HMD as a share of the stature.
+const EYES: f32 = 0.935;
+/// Wrist against its place behind the controller, m of depth. Controllers further than HAND_OFF from
+/// where the camera sees the wrist are lying somewhere or in the other hand.
+const HAND: f32 = 0.02;
+/// How far the depth of the elbow may then change in a frame, m.
+const ELBOW: f32 = 0.05;
+const HAND_OFF: f32 = 0.12;
+/// Shoulders or hips this much too near, m, are in the wrong one of two possible places.
+const ASTRAY: f32 = 0.12;
+/// Hips turned relative to the shoulders, m of depth difference.
+const TWIST: f32 = 0.03;
+/// One hip higher than the other, m. From a raised camera, hips that tilt look like hips that turn.
+const LEVEL: f32 = 0.02;
+/// Torso turned relative to the feet: depth difference as a share of the width. One camera cannot
+/// tell a torso turned left from one turned right; the feet on the floor can.
+const TURN: f32 = 0.35;
+/// The feet lie on the floor and show their direction well. Hips and shoulders seen from the front
+/// do not, so they face where the feet point, plus whatever the camera sees beyond DEAD, degrees.
+const DEAD: f32 = 12.0;
+/// The same for the HMD, whose turn counts for half of the chest's; people look around.
+const LOOK: f32 = 20.0;
+/// Time constant for these, s.
+const TURN_TIME: f32 = 0.15;
+/// Time constant for the direction of the feet, s, and how flat a foot has to be, m.
+const HEADING_TIME: f32 = 0.3;
+const FLAT: f32 = 0.10;
+/// Of someone who sits, with crossed legs perhaps, the thighs show the direction instead. Sitting
+/// begins at the first and is complete at the second share of the thigh that is level.
+const SEATED: [f32; 2] = [0.75, 0.92];
+/// The angle of the ankle cannot be measured well enough. A foot lies flat on the floor, and the
+/// higher it is raised, in units of RAISED m, the more it is held at a right angle to the shin and
+/// turns with the hips. STANCE_TIME is the time constant for its direction on the floor, s; the
+/// measured one keeps the share AIR in the air.
+const RAISED: f32 = 0.06;
+const STANCE_TIME: f32 = 0.2;
+const AIR: f32 = 0.1;
+/// The solution shortens legs by 2 to 3 cm when the HMD sinks a little. An avatar's legs cannot get
+/// shorter: its knees would bend by 25 degrees. The hips are therefore raised, up to RISE m, until
+/// standing legs have their length at the bend that the knees really show. RISE_TIME smooths it, s.
+const RISE: f32 = 0.05;
+const RISE_TIME: f32 = 0.1;
+/// Pull of a low, slow foot to the floor: strength in m, gone at FLOOR_WIDTH m, weaker from
+/// FLOOR_SPEED m/s.
+const FLOOR: f32 = 0.02;
+const FLOOR_WIDTH: f32 = 0.15;
+const FLOOR_SPEED: f32 = 0.4;
+/// Below the floor, m.
+const BELOW: f32 = 0.01;
+/// Knees stay in front of the line from hip to ankle, m.
+const KNEE: f32 = 0.02;
+const KNEE_MIN: f32 = 0.01;
+/// How fast depth may change, m/s: when still, plus per m/s across the picture.
+const DEPTH_STILL: f32 = 0.4;
+const DEPTH_MOVE: f32 = 1.0;
+// Choice between mirror-image leg poses.
+/// A foot this many leg lengths from the hip may be standing.
+const REACH: f32 = 1.25;
+/// Knee behind the hip, m, plus per m/s of walking forward, before the leg counts as mirrored.
+const EXT: f32 = 0.08;
+const EXT_V: f32 = 0.3;
+const BRANCH_SD: f32 = 0.1;
+/// A foot set back and one lifted look the same. The height of a foot therefore follows from how
+/// far back it would stand, compared to where this person usually has it: up to PLANTED, m, it is
+/// on the floor, beyond that it is lifted, going up and LIFT_FORWARD of that forward. There
+/// are no modes to switch between.
+const PLANTED: f32 = 0.05;
+const LIFT_FORWARD: f32 = 0.3;
+const LIFT_MAX: f32 = 0.9;
+/// How certain that is, m.
+const FOOT_SD: f32 = 0.03;
+/// The usual place is learnt within PLACE seconds from a foot that rests, and hardly at all from
+/// one that moves. Standing feet drift by 0.01 to 0.03 m/s in the picture, raised ones cannot be
+/// held that still: 0.15 and more. REST lies between.
+const PLACE: f32 = 0.3;
+const PLACE_AWAY: f32 = 12.0;
+const REST: f32 = 0.05;
+const REST_TIME: f32 = 0.15;
+/// Time constant for showing a change of branch, s.
+const BLEND: f32 = 0.12;
+/// Fastest knees and ankles, m/s: when they rest in the picture, and how much more per m/s seen.
+const PACE: f32 = 0.4;
+const PACE_SEEN: f32 = 1.5;
+/// Share of the hips' measured turn to believe.
+const SHRINK: f32 = 0.5;
+const ITERS: usize = 3;
+
+/// Heading of a level direction, degrees.
+fn yaw(v: V3) -> f32 {
+    v[0].atan2(v[2]).to_degrees()
+}
+/// What is left of an angle beyond `dead`.
+fn beyond(a: f32, dead: f32) -> f32 {
+    let a = (a + 180.0).rem_euclid(360.0) - 180.0;
+    a.signum() * (a.abs() - dead).max(0.0)
+}
+
+/// Points on the ray at distance `l` from `p`; the nearest point if the ray passes further away.
+fn sphere(p: V3, l: f32, ray: V3) -> [V3; 2] {
+    let u = mul(ray, 1.0 / norm(ray));
+    let (m, d2) = (dot(p, u), dot(p, p));
+    let h = (l * l - (d2 - m * m)).max(0.0).sqrt();
+    [mul(u, m - h), mul(u, m + h)]
+}
+
+/// Normal equations over N unknowns.
+struct Rows<const N: usize> {
+    a: [[f32; N]; N],
+    g: [f32; N],
+}
+impl<const N: usize> Rows<N> {
+    fn new() -> Self {
+        Self {
+            a: [[0.0; N]; N],
+            g: [0.0; N],
+        }
+    }
+    /// `j`: (point, derivative by its position). Only the lower triangle is filled.
+    fn add(&mut self, j: &[(usize, V3)], r: f32, w: f32) {
+        for &(p, jp) in j {
+            for c in 0..3 {
+                if jp[c] == 0.0 {
+                    continue;
+                }
+                let row = 3 * p + c;
+                self.g[row] += w * r * jp[c];
+                for &(q, jq) in j {
+                    for d in 0..3 {
+                        let col = 3 * q + d;
+                        if col <= row {
+                            self.a[row][col] += w * jp[c] * jq[d];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Cholesky; adds the step (at most 0.3 m per point) to x. The prior keeps it positive definite.
+    fn step(mut self, x: &mut [V3]) {
+        let (a, b) = (&mut self.a, &mut self.g);
+        for i in 0..N {
+            for j in 0..=i {
+                let mut s = a[i][j];
+                for k in 0..j {
+                    s -= a[i][k] * a[j][k];
+                }
+                a[i][j] = if i == j {
+                    s.max(1e-6).sqrt()
+                } else {
+                    s / a[j][j]
+                };
+            }
+            for k in 0..i {
+                b[i] -= a[i][k] * b[k];
+            }
+            b[i] /= a[i][i];
+        }
+        for i in (0..N).rev() {
+            for k in i + 1..N {
+                b[i] -= a[k][i] * b[k];
+            }
+            b[i] /= a[i][i];
+        }
+        for (i, x) in x.iter_mut().enumerate() {
+            let d = [b[3 * i], b[3 * i + 1], b[3 * i + 2]];
+            *x = sub(*x, mul(d, (0.3 / norm(d).max(1e-9)).min(1.0)));
+        }
+    }
+}
+
+/// What calibration and HMD know about a frame. Camera space is x right, y down, z forward.
+#[derive(Clone, Copy)]
+pub struct Anchor {
+    pub hmd: V3,
+    /// Where the HMD faces, if the driver says so.
+    pub face: Option<V3>,
+    /// Left and right controller, if tracked.
+    pub hands: [Option<V3>; 2],
+    /// Straight up.
+    pub up: V3,
+    /// Height of the camera above the floor.
+    pub height: f32,
+}
+
+/// Works in a level space with its origin at the camera: x right, y up, z away.
+pub struct Solver {
+    /// Axes of that space in camera coordinates.
+    q: [V3; 3],
+    /// Shoulders to ankles, COCO order from keypoint 5 on.
+    x: Option<[V3; 12]>,
+    /// Toes and heel relative to the ankle.
+    feet: [Option<[V3; 3]>; 2],
+    /// Where the feet point, on average; level, about 1 long. Towards the camera at first.
+    heading: V3,
+    /// Turn of hips and chest relative to that, degrees.
+    turn: [f32; 2],
+    /// For how long a leg has looked like it is in the wrong branch.
+    doubt: [f32; 2],
+    /// Where each foot usually stands: in front of its hip and to the right of it, m.
+    place: [Option<[f32; 2]>; 2],
+    /// Where each foot points, degrees, and how far its toes are down.
+    stance: Option<[[f32; 2]; 2]>,
+    /// How much the hips are raised, m.
+    rise: f32,
+    /// Velocity of the ankles across the picture, m/s, averaged so that noise cancels out.
+    drift: [[f32; 2]; 2],
+    /// Smoothed velocity of the HMD.
+    vel: V3,
+    hmd: Option<V3>,
+    /// Knee and ankle offsets that hide a change of branch; they decay.
+    fade: [[V3; 2]; 2],
+    /// Knees and ankles as last given out.
+    given: Option<[V3; 4]>,
+    gates: [Gate; 23],
+    smooth: [[OneEuro; 2]; 23],
+    /// Previous picture coordinates, and speed across the picture in m/s.
+    uv: Option<[[f32; 2]; 23]>,
+    speed: [f32; 23],
+}
+
+struct Obs<'a> {
+    ray: &'a [V3],
+    uv: &'a [[f32; 2]],
+    trust: &'a [f32],
+    /// Uncertainty of the predicted depth, m.
+    sd: &'a [f32],
+    /// Focal length, pixels.
+    f: f32,
+}
+
+impl Solver {
+    pub fn new() -> Self {
+        Self {
+            q: [[0.0; 3]; 3],
+            x: None,
+            feet: [None; 2],
+            heading: [0.0, 0.0, -1.0],
+            turn: [0.0; 2],
+            doubt: [0.0; 2],
+            place: [None; 2],
+            stance: None,
+            rise: 0.0,
+            drift: [[0.0; 2]; 2],
+            vel: [0.0; 3],
+            hmd: None,
+            fade: [[[0.0; 3]; 2]; 2],
+            given: None,
+            gates: [Gate::default(); 23],
+            smooth: [[OneEuro::new(MIN_CUTOFF, BETA); 2]; 23],
+            uv: None,
+            speed: [0.0; 23],
+        }
+    }
+
+    /// Where hips, chest, left and right foot point, in camera space.
+    pub fn facing(&self) -> [V3; 4] {
+        let to = yaw(self.heading);
+        let [hips, chest] = self.turn.map(|t| [to + t, 0.0]);
+        let [left, right] = self.stance.unwrap_or([hips; 2]);
+        [hips, chest, left, right].map(|[to, down]| {
+            let ((s, c), (ds, dc)) = (to.to_radians().sin_cos(), down.to_radians().sin_cos());
+            self.cam([s * dc, -ds, c * dc])
+        })
+    }
+    fn cam(&self, p: V3) -> V3 {
+        std::array::from_fn(|c| (0..3).map(|a| self.q[a][c] * p[a]).sum())
+    }
+    fn cam_axis(&self, i: usize) -> V3 {
+        [self.q[0][i], self.q[1][i], self.q[2][i]]
+    }
+    fn points<const N: usize>(&self, n: &mut Rows<N>, x: &[V3], pred: &[V3], o: &Obs) {
+        let ax = [self.cam_axis(0), self.cam_axis(1), self.cam_axis(2)];
+        for i in 0..x.len() {
+            let u = mul(o.ray[i], 1.0 / norm(o.ray[i]));
+            n.add(&[(i, u)], dot(sub(x[i], pred[i]), u), o.sd[i].powi(-2));
+            let q = ax.map(|a| dot(a, x[i]));
+            let e = [q[0] / q[2] - o.uv[i][0], q[1] / q[2] - o.uv[i][1]];
+            let sg = PX / o.f / o.trust[i];
+            let w = sg.powi(-2);
+            for k in 0..2 {
+                n.add(
+                    &[(i, mul(sub(ax[k], mul(ax[2], q[k] / q[2])), 1.0 / q[2]))],
+                    e[k],
+                    w,
+                );
+            }
+        }
+    }
+    fn bone<const N: usize>(&self, n: &mut Rows<N>, x: &[V3], i: usize, j: usize, len: f32) {
+        let d = sub(x[i], x[j]);
+        let l = norm(d).max(1e-3);
+        let u = mul(d, 1.0 / l);
+        let r = l - len;
+        let ends = [(j, mul(u, -1.0)), (i, u)];
+        // Upper arms: the depth of an elbow is uncertain and must not pull the torso along.
+        let arm = N == 36 && matches!((i, j), (0, 2) | (1, 3));
+        n.add(&ends[..if arm { 1 } else { 2 }], r, BONE.powi(-2));
+    }
+    fn ground<const N: usize>(&self, n: &mut Rows<N>, i: usize, y: f32, speed: f32) {
+        let sq = |v: f32| v * v;
+        let mut w = FLOOR.powi(-2) / sq(1.0 + sq(speed / FLOOR_SPEED))
+            * sq((1.0 - sq(y / FLOOR_WIDTH)).max(0.0));
+        if y < 0.0 {
+            w = BELOW.powi(-2);
+        }
+        n.add(&[(i, [0.0, 1.0, 0.0])], y, w);
+    }
+    /// Where on their rays the ankles are; `floor` is the height of a standing one.
+    fn lift(&mut self, hips: [V3; 2], rays: [V3; 2], floor: f32, dt: f32) -> [V3; 2] {
+        let ahead = mul(self.heading, 1.0 / norm(self.heading).max(0.3));
+        let right = [ahead[2], 0.0, -ahead[0]];
+        let rays = rays.map(|r| mul(r, 1.0 / norm(r)));
+        let stand = rays.map(|r| mul(r, floor / r[1].min(-0.05)));
+        // How much further away than usual they would stand.
+        let mut back: [f32; 2] = std::array::from_fn(|i| {
+            let d = sub(stand[i], hips[i]);
+            let [a, b] = self.place[i].unwrap_or([dot(d, ahead), dot(d, right)]);
+            d[2] - (a * ahead[2] + b * right[2])
+        });
+        // One foot is on the floor.
+        let both = back[0].min(back[1]).max(0.0);
+        back = back.map(|b| b - both);
+        std::array::from_fn(|i| {
+            let d = sub(stand[i], hips[i]);
+            let up = (back[i] - PLANTED).max(0.0);
+            let now = [dot(d, ahead), dot(d, right)].map(|v| v.clamp(-0.4, 0.4));
+            let old = self.place[i].unwrap_or(now);
+            let rest = 1.0 / (1.0 + (self.drift[i][0].hypot(self.drift[i][1]) / REST).powi(4));
+            let a = (dt * (rest / PLACE + 1.0 / PLACE_AWAY)).min(1.0);
+            self.place[i] = Some([0, 1].map(|k| old[k] + a * (now[k] - old[k])));
+            let r = rays[i];
+            // Per m towards the camera: height won, and distance beyond what lifting takes.
+            let (high, near) = (-r[1], r[2] - LIFT_FORWARD * r[1] * ahead[2]);
+            let along = (up / near.max(0.3)).min(LIFT_MAX / high.max(0.05));
+            sub(stand[i], mul(r, along))
+        })
+    }
+
+    /// Camera-space joints. `k` holds x/z, y/z and confidence of each keypoint as an ideal camera
+    /// with focal length `f` (pixels) sees it, `h` is the stature.
+    pub fn step(&mut self, k: &[V3; 23], at: &Anchor, h: f32, f: f32, dt: f32) -> [Option<V3>; 23] {
+        let (mut k, dt) = (*k, dt.clamp(1e-3, 0.2));
+        if k[11][2].max(k[12][2]) <= THR {
+            *self = Self::new();
+            return [None; 23];
+        }
+        let away = sub([0.0, 0.0, 1.0], mul(at.up, at.up[2]));
+        let away = mul(away, 1.0 / norm(away).max(1e-3));
+        self.q = [cross(at.up, away).map(|v| -v), at.up, away];
+        let hmd = self.q.map(|a| dot(a, at.hmd));
+        let fl = -at.height;
+        let duck = (EYES * h - (hmd[1] - fl)).max(0.0);
+        let down = at.face.map_or(0.0, |f| -dot(self.q[1], f)).max(0.0);
+        let rng = self.x.map_or(2.0, |x| x[6][2]);
+        for (g, k) in self.gates.iter_mut().zip(&mut k) {
+            *k = g.update(*k, dt, 8.0 / rng, 0.04 / rng);
+        }
+        let trust = k.map(|k| {
+            if k[2] > THR {
+                ((k[2] - 0.3) / 0.4).clamp(0.3, 1.0)
+            } else {
+                0.05
+            }
+        });
+        // Pixels are smoothed here, as metres at 2 m, before any geometry.
+        let uv: [[f32; 2]; 23] = std::array::from_fn(|i| {
+            std::array::from_fn(|a| {
+                self.smooth[i][a].update(k[i][a] * 2.0, dt, trust[i].max(0.3)) / 2.0
+            })
+        });
+        let ray = uv.map(|p| {
+            std::array::from_fn(|r| self.q[r][0] * p[0] + self.q[r][1] * p[1] + self.q[r][2])
+        });
+        if let Some(p) = self.uv {
+            for (i, d) in self.drift.iter_mut().enumerate() {
+                for (a, d) in d.iter_mut().enumerate() {
+                    let v = (uv[i + 15][a] - p[i + 15][a]) * rng / dt;
+                    *d += (dt / REST_TIME).min(1.0) * (v - *d);
+                }
+            }
+            for i in 0..23 {
+                let v = (uv[i][0] - p[i][0]).hypot(uv[i][1] - p[i][1]) * rng / dt;
+                self.speed[i] += (dt / 0.06).min(1.0) * (v - self.speed[i]);
+            }
+        }
+        self.uv = Some(uv);
+        let mut sd = [0.3f32; 12];
+        let grow = |sp: f32| dt * (DEPTH_STILL + DEPTH_MOVE * sp);
+        let pred: [V3; 12] = match (self.x, self.hmd) {
+            (Some(mut x), Some(before)) => {
+                // The body follows the HMD, up and down less so the lower it is.
+                let d = sub(hmd, before);
+                for (j, g, down) in [(0, 1.0, 1.0), (6, 0.9, 0.7), (8, 0.4, 0.2)] {
+                    for x in &mut x[j..j + 2] {
+                        *x = add(*x, [g * d[0], down * d[1], g * d[2]]);
+                    }
+                }
+                sd = std::array::from_fn(|i| grow(self.speed[i + 5]));
+                let v = mul(sub(hmd, before), 1.0 / dt);
+                self.vel = add(self.vel, mul(sub(v, self.vel), (dt / 0.2).min(1.0)));
+                x
+            }
+            _ => std::array::from_fn(|i| mul(ray[i + 5], (hmd[2] + NECK_BACK) / ray[i + 5][2])),
+        };
+        self.hmd = Some(hmd);
+        // The rays to shoulders and hips meet the reach of neck and torso twice. Of someone who
+        // faces the camera, the nearer place is in front of and above the right one.
+        let mut pred = pred;
+        if self.heading[2] < -0.3 {
+            let mid = |x: &[V3; 12], i: usize| mul(add(x[i], x[i + 1]), 0.5);
+            for (i, len) in [(0, HEAD * h), (6, 0.288 * h)] {
+                let from = if i == 0 { hmd } else { mid(&pred, 0) };
+                let far = sphere(from, len, mul(add(ray[i + 5], ray[i + 6]), 0.5))[1];
+                let off = far[2] - mid(&pred, i)[2];
+                if off > ASTRAY {
+                    for j in i..i + 2 {
+                        pred[j] = add(pred[j], mul(ray[j + 5], off / ray[j + 5][2]));
+                        sd[j] = sd[j].max(0.1);
+                    }
+                }
+            }
+        }
+        let (mut x, mut pred) = (pred, pred);
+        let feet = self.lift([x[6], x[7]], [ray[15], ray[16]], fl + ANKLE_H * h, dt);
+        for i in 0..2 {
+            (pred[i + 10], sd[i + 10]) = (feet[i], FOOT_SD);
+            x[i + 10] = feet[i];
+        }
+        // Controllers give the true depth of the hands, and with it that of the elbows.
+        for (i, hand) in at.hands.iter().enumerate() {
+            let Some(p) = hand.map(|p| self.q.map(|a| dot(a, p))) else {
+                continue;
+            };
+            let seen = mul(ray[i + 9], p[2] / ray[i + 9][2]);
+            if k[i + 9][2] > THR && norm(sub(p, seen)) < HAND_OFF {
+                (x[i + 4], pred[i + 4], sd[i + 4]) = (seen, seen, HAND);
+                sd[i + 2] = sd[i + 2].max(ELBOW);
+            }
+        }
+        for pass in 0..2 {
+            let obs = Obs {
+                ray: &ray[5..17],
+                uv: &uv[5..17],
+                trust: &trust[5..17],
+                sd: &sd,
+                f,
+            };
+            for _ in 0..if self.x.is_some() { ITERS } else { 15 } {
+                let mut n = Rows::<36>::new();
+                self.points(&mut n, &x, &pred, &obs);
+                for (i, j, l) in BONES {
+                    self.bone(&mut n, &x, i, j, l * h);
+                }
+                let (sh, hp) = ((x[0][2] + x[1][2]) / 2.0, (x[6][2] + x[7][2]) / 2.0);
+                let (p, m) = ([0.0, 0.0, 0.5], [0.0, 0.0, -0.5]);
+                let back = -(NECK_BACK + NECK_DOWN * down) * self.heading[2];
+                n.add(&[(0, p), (1, p)], sh - hmd[2] - back, NECK.powi(-2));
+                n.add(
+                    &[(0, m), (1, m), (6, p), (7, p)],
+                    hp - sh,
+                    (LEAN + LEAN_DUCK * duck).powi(-2),
+                );
+                let d = sub(mul(add(x[0], x[1]), 0.5), hmd);
+                let l = norm(d).max(1e-3);
+                let u = mul(d, 0.5 / l);
+                n.add(&[(0, u), (1, u)], l - HEAD * h, BONE.powi(-2));
+                let z = |v: f32| [0.0, 0.0, v];
+                for (l, r, width) in [(0, 1, 0.21 * h), (6, 7, 0.11 * h)] {
+                    n.add(
+                        &[(r, z(1.0)), (l, z(-1.0))],
+                        x[r][2] - x[l][2] + self.heading[0] * width,
+                        (TURN * width).powi(-2),
+                    );
+                }
+                let y = |v: f32| [0.0, v, 0.0];
+                n.add(
+                    &[(6, y(1.0)), (7, y(-1.0))],
+                    x[6][1] - x[7][1],
+                    LEVEL.powi(-2),
+                );
+                n.add(
+                    &[(7, z(1.0)), (6, z(-1.0)), (1, z(-0.52)), (0, z(0.52))],
+                    x[7][2] - x[6][2] - 0.52 * (x[1][2] - x[0][2]),
+                    TWIST.powi(-2),
+                );
+                let r = [x[7][0] - x[6][0], 0.0, SHRINK * (x[7][2] - x[6][2])];
+                let len = r[0].hypot(r[2]);
+                for (hip, kn, an) in [(6, 8, 10), (7, 9, 11)] {
+                    let y = x[an][1] - fl - ANKLE_H * h;
+                    if y < 0.0 {
+                        self.ground(&mut n, an, y, 0.0);
+                    }
+                    if len > 0.03 {
+                        let v = [-r[2] / len, 0.0, r[0] / len];
+                        let b = dot(v, sub(x[kn], mul(add(x[hip], x[an]), 0.5))) - KNEE_MIN;
+                        if b < 0.0 {
+                            n.add(
+                                &[(kn, v), (hip, mul(v, -0.5)), (an, mul(v, -0.5))],
+                                b,
+                                KNEE.powi(-2),
+                            );
+                        }
+                    }
+                }
+                n.step(&mut x);
+            }
+            if pass == 1 {
+                break;
+            }
+            // A raised knee and a leg stretched out behind look the same. Hips hardly extend, so
+            // when the solution drifts there, restart that leg from the other intersection.
+            let r = [x[7][0] - x[6][0], 0.0, SHRINK * (x[7][2] - x[6][2])];
+            let len = r[0].hypot(r[2]);
+            if len < 0.03 {
+                break;
+            }
+            let v = [-r[2] / len, 0.0, r[0] / len];
+            let mut again = false;
+            for (hip, kn, an) in [(6, 8, 10), (7, 9, 11)] {
+                let side = hip - 6;
+                let far = |a: &V3, b: &V3| dot(v, *a).total_cmp(&dot(v, *b));
+                // A trailing leg is normal while walking forward.
+                let ext = EXT + EXT_V * dot(v, self.vel).max(0.0);
+                let ry = ray[an + 5];
+                // Could this leg be standing on the floor? Then it is.
+                let g = mul(ry, (fl + ANKLE_H * h) / ry[1].min(-0.05));
+                let stand = if norm(sub(x[hip], g)) > REACH * 0.491 * h {
+                    None
+                } else {
+                    sphere(x[hip], 0.245 * h, ray[kn + 5])
+                        .into_iter()
+                        .map(|k| (k, (norm(sub(k, g)) - 0.246 * h).abs()))
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                };
+                let (k, a, wait) = match stand {
+                    None if dot(v, sub(x[hip], x[kn])) > ext => {
+                        let k = sphere(x[hip], 0.245 * h, ray[kn + 5])
+                            .into_iter()
+                            .max_by(far)
+                            .unwrap();
+                        (
+                            k,
+                            sphere(k, 0.246 * h, ry).into_iter().min_by(far).unwrap(),
+                            0.0,
+                        )
+                    }
+                    _ => {
+                        self.doubt[side] = 0.0;
+                        continue;
+                    }
+                };
+                if dot(v, sub(k, x[kn])).abs().max(norm(sub(a, x[an]))) < 0.08 {
+                    self.doubt[side] = 0.0;
+                    continue;
+                }
+                self.doubt[side] += dt;
+                if self.doubt[side] < wait {
+                    continue;
+                }
+                self.doubt[side] = 0.0;
+                if cfg!(test) && std::env::var_os("FBT_LOG").is_some() {
+                    eprintln!("SW {side} jump {:.2}", norm(sub(k, x[kn])));
+                }
+                self.fade[side] = [
+                    add(self.fade[side][0], sub(x[kn], k)),
+                    add(self.fade[side][1], sub(x[an], a)),
+                ];
+                (x[kn], x[an], pred[kn], pred[an]) = (k, a, k, a);
+                (sd[kn], sd[an]) = (BRANCH_SD, BRANCH_SD);
+                again = true;
+            }
+            if !again {
+                break;
+            }
+        }
+        self.x = Some(x);
+        let mut out = [[0.0; 3]; 23];
+        let mut seen = [None; 2];
+        let was = yaw(self.heading) + self.turn[0];
+        for (i, back) in [0.0, 0.02, 0.02, 0.1, 0.1].into_iter().enumerate() {
+            out[i] = mul(ray[i], (hmd[2] + back) / ray[i][2]);
+        }
+        out[5..17].copy_from_slice(&x);
+        let thigh = [0, 1].map(|i| {
+            let d = sub(x[i + 8], x[i + 6]);
+            [d[0], 0.0, d[2]]
+        });
+        // As level as the less level one: raising a knee is not sitting.
+        let level = norm(thigh[0]).min(norm(thigh[1])) / (0.245 * h);
+        let seated = ((level - SEATED[0]) / (SEATED[1] - SEATED[0])).clamp(0.0, 1.0);
+        let along = add(thigh[0], thigh[1]);
+        let len = norm(along);
+        if len > 0.245 * h {
+            let a = seated * (dt / HEADING_TIME).min(1.0);
+            let to = mul(along, 1.0 / len);
+            self.heading = add(self.heading, mul(sub(to, self.heading), a));
+        }
+        for (side, (an, b)) in [(15, 17), (16, 20)].into_iter().enumerate() {
+            let sp = [self.speed[b], self.speed[b + 1], self.speed[b + 2]];
+            let (a, first) = (x[an - 5], self.feet[side].is_none());
+            let rel = self.feet[side].unwrap_or_else(|| {
+                std::array::from_fn(|i| sub(mul(ray[b + i], a[2] / ray[b + i][2]), a))
+            });
+            let sd = if first { [0.3; 3] } else { sp.map(grow) };
+            let pred = rel.map(|r| add(a, r));
+            let mut y = pred;
+            let obs = Obs {
+                ray: &ray[b..b + 3],
+                uv: &uv[b..b + 3],
+                trust: &trust[b..b + 3],
+                sd: &sd,
+                f,
+            };
+            for _ in 0..ITERS {
+                let mut n = Rows::<9>::new();
+                self.points(&mut n, &y, &pred, &obs);
+                for (i, j, l) in FOOT {
+                    self.bone(&mut n, &y, i, j, l * h);
+                }
+                for i in 0..3 {
+                    let d = sub(y[i], a);
+                    let l = norm(d).max(1e-3);
+                    n.add(
+                        &[(i, mul(d, 1.0 / l))],
+                        l - FOOT_ANKLE[i] * h,
+                        BONE.powi(-2),
+                    );
+                    self.ground(&mut n, i, y[i][1] - fl - FOOT_H[i] * h, sp[i]);
+                }
+                n.step(&mut y);
+            }
+            self.feet[side] = Some(y.map(|p| sub(p, a)));
+            let d = sub(mul(add(y[0], y[1]), 0.5), y[2]);
+            let len = d[0].hypot(d[2]);
+            seen[side] = (len > 0.05).then(|| yaw(d));
+            if y.iter().all(|p| p[1] - fl < FLAT) && len > 0.05 {
+                let to = [d[0] / len, 0.0, d[2] / len];
+                // Half the rate for each foot.
+                let a = 0.5 * (1.0 - seated) * (dt / HEADING_TIME).min(1.0);
+                self.heading = add(self.heading, mul(sub(to, self.heading), a));
+            }
+            out[b..b + 3].copy_from_slice(&y);
+        }
+        let front = |l: V3, r: V3| yaw([l[2] - r[2], 0.0, r[0] - l[0]]);
+        let to = yaw(self.heading);
+        let hips = beyond(front(x[6], x[7]) - to, DEAD);
+        let mut chest = beyond(front(x[0], x[1]) - to, DEAD);
+        if let Some(f) = at.face {
+            let look = yaw(self.q.map(|a| dot(a, f)));
+            chest = 0.5 * (chest + beyond(look - to, LOOK));
+        }
+        for (t, new) in self.turn.iter_mut().zip([hips, chest]) {
+            *t += (dt / TURN_TIME).min(1.0) * beyond(new - *t, 0.0);
+        }
+        let hips = yaw(self.heading) + self.turn[0];
+        let mut stance = self.stance.unwrap_or([[hips, 0.0]; 2]);
+        for (side, [to, down]) in stance.iter_mut().enumerate() {
+            let (kn, an) = (x[side + 8], x[side + 10]);
+            let up = ((an[1] - fl - ANKLE_H * h) / RAISED).max(0.0);
+            let air = up * up / (1.0 + up * up);
+            *to += air * beyond(hips - was, 0.0);
+            if let Some(seen) = seen[side] {
+                let share = AIR + (1.0 - AIR) * (1.0 - air);
+                let rate = if self.stance.is_some() {
+                    share * dt / STANCE_TIME
+                } else {
+                    1.0
+                };
+                *to += rate.min(1.0) * beyond(seen - *to, 0.0);
+            }
+            let (s, c) = to.to_radians().sin_cos();
+            let shin = sub(kn, an);
+            let lean = (shin[0] * s + shin[2] * c)
+                .atan2(shin[1].max(0.05))
+                .to_degrees();
+            *down += (dt / TURN_TIME).min(1.0) * (air * lean.clamp(-40.0, 60.0) - *down);
+        }
+        self.stance = Some(stance);
+        let (mut short, mut sum) = (0.0, 0.0);
+        for (hip, kn, an) in [(6, 8, 10), (7, 9, 11)] {
+            let (a, b) = (sub(x[hip], x[kn]), sub(x[kn], x[an]));
+            let (la, lb) = (0.245 * h, 0.246 * h);
+            let cos = dot(a, b) / (norm(a) * norm(b)).max(1e-3);
+            let d = norm(sub(x[hip], x[an])).max(1e-3);
+            let miss = (la * la + lb * lb + 2.0 * la * lb * cos).max(0.0).sqrt() - d;
+            // Upright legs with the foot on the floor count.
+            let upright = (((x[hip][1] - x[an][1]) / d - 0.85) / 0.1).clamp(0.0, 1.0);
+            let raised = (x[an][1] - fl - ANKLE_H * h) / RAISED;
+            let w = upright * (1.0 - raised).clamp(0.0, 1.0);
+            (short, sum) = (short + w * miss, sum + w);
+        }
+        let short = short / sum.max(1.0);
+        self.rise += (dt / RISE_TIME).min(1.0) * (short.clamp(0.0, RISE) - self.rise);
+        for (j, share) in [(11, 1.0), (12, 1.0), (13, 0.5), (14, 0.5)] {
+            out[j][1] += share * self.rise;
+        }
+        // A change of branch reaches the output gradually.
+        for side in 0..2 {
+            for (n, js) in [(0, &[13][..]), (1, &[15, 17, 18, 19][..])] {
+                let f = &mut self.fade[side][n];
+                *f = mul(*f, (-dt / BLEND).exp());
+                for j in js {
+                    let j = if *j < 17 { j + side } else { j + 3 * side };
+                    out[j] = add(out[j], *f);
+                }
+            }
+        }
+        // Legs move in space only as fast as they do in the picture, more or less.
+        if let Some(given) = self.given {
+            for (n, before) in given.into_iter().enumerate() {
+                let j = 13 + n;
+                let d = sub(out[j], before);
+                let pace = PACE + norm(self.vel) + PACE_SEEN * trust[j] * self.speed[j];
+                let over = 1.0 - (dt * pace / norm(d).max(1e-4)).min(1.0);
+                let back = mul(d, -over);
+                out[j] = add(out[j], back);
+                if j > 14 {
+                    let toe = 17 + 3 * (j - 15);
+                    for p in &mut out[toe..toe + 3] {
+                        *p = add(*p, back);
+                    }
+                }
+            }
+        }
+        self.given = Some([out[13], out[14], out[15], out[16]]);
+        std::array::from_fn(|i| (k[i][2] > THR * 0.7).then(|| self.cam(out[i])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Someone 1.7 m tall facing the camera 2.5 m away, left hand reaching out to it, then
+    /// drawn back. Returns the largest error of that elbow and of the shoulders, m.
+    fn reach(controller: bool) -> (f32, f32) {
+        let h = 1.7;
+        let mut s = Solver::new();
+        let (mut elbow, mut torso) = (0f32, 0f32);
+        for n in 0..300 {
+            // y up, seen from 1 m above the floor.
+            let a = 0.7 + 0.7 * (n as f32 * 0.04).sin();
+            let y = |v: f32| v - 1.0;
+            let (sh, hip, z) = (0.105 * h, 0.055 * h, 2.6);
+            let mut p = [[0.0, y(1.608), 2.47]; 23];
+            for (i, side) in [(0, 1.0), (1, -1.0)] {
+                p[5 + i] = [side * sh, y(1.401), z];
+                p[7 + i] = [side * sh, y(1.401 - 0.186 * h), z];
+                p[9 + i] = [side * sh, y(1.401 - 0.332 * h), z];
+                p[11 + i] = [side * hip, y(0.911), z];
+                p[13 + i] = [side * hip, y(0.495), z - 0.03];
+                p[15 + i] = [side * hip, y(0.077), z];
+                let b = 17 + 3 * i;
+                p[b] = [side * hip, y(0.02), z - 0.15];
+                p[b + 1] = [side * (hip + 0.08), y(0.02), z - 0.13];
+                p[b + 2] = [side * hip, y(0.03), z + 0.06];
+            }
+            let along = [0.0, -a.cos(), -a.sin()];
+            p[7] = add(p[5], mul(along, 0.186 * h));
+            p[9] = add(p[7], mul(along, 0.146 * h));
+            let k = p.map(|p| [p[0] / p[2], -p[1] / p[2], 0.9]);
+            let cam = |p: V3| [p[0], -p[1], p[2]];
+            let at = Anchor {
+                hmd: cam(p[0]),
+                face: None,
+                hands: [controller.then(|| cam(p[9])), None],
+                up: [0.0, -1.0, 0.0],
+                height: 1.0,
+            };
+            let out = s.step(&k, &at, h, 780.0, 0.022);
+            if n > 60 {
+                let off = |i: usize| norm(sub(out[i].unwrap(), cam(p[i])));
+                elbow = elbow.max(off(7));
+                torso = torso.max(off(5)).max(off(6)).max(off(11));
+            }
+        }
+        (elbow, torso)
+    }
+
+    #[test]
+    fn reaching_arm() {
+        let (with, without) = (reach(true), reach(false));
+        eprintln!("elbow, torso: with controller {with:?}, without {without:?}");
+        assert!(with.0 < 0.08 && with.0 <= without.0);
+        assert!(with.1.max(without.1) < 0.06);
+    }
+}

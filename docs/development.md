@@ -12,7 +12,7 @@ Jetson側のプログラム、開発環境、CI、コンテナはarm64だけを�
 
 - git hookを有効にする (`core.hooksPath` を `.githooks` に)
 - **Jetson以外**: `devbox.json` のツールを使えるようにする (Rust、GStreamer、libjpeg-turbo、Python、shellcheck、git)。版は `devbox.lock` で固定される
-- **Jetson**: `/mnt/nas/toolchain/env.sh` を読む。devboxは使わない。CUDAとTensorRTはシステムのライブラリを前提にしていて、Nixのものと混ぜられないため
+- **Jetson**: JetPackが入れたCUDAとTensorRTを使う。`/mnt/nas/toolchain/env.sh` があれば読む。devboxは呼び出さない
 
 direnvを使わない時は `devbox shell` で入り、`git config core.hooksPath .githooks` を一度実行する。
 

@@ -18,7 +18,7 @@ pub struct Frame {
     pub t: f64,
     /// When the picture reached this machine, before decoding it or waiting for the GPU.
     pub at: Instant,
-    /// The picture as the camera sent it, if `keep_jpeg` is set or only the circuit decoded it.
+    /// The picture as the camera sent it, if it sent a JPEG.
     pub jpeg: Option<Vec<u8>>,
 }
 
@@ -251,7 +251,6 @@ pub struct Capture {
     jpeg: jpeg::Decoder,
     /// Tried first if there is one.
     pub circuit: Option<Circuit>,
-    pub keep_jpeg: bool,
 }
 
 /// How often the CPU had to cut out a part of a picture that the circuit had decoded.
@@ -315,7 +314,6 @@ impl Capture {
             newest,
             jpeg: jpeg::Decoder::new()?,
             circuit: None,
-            keep_jpeg: false,
         })
     }
 
@@ -360,14 +358,13 @@ impl Capture {
             }
             match self.jpeg.decode(&map, w, h) {
                 Ok(data) => {
-                    let jpeg = self.keep_jpeg.then(|| map.to_vec());
                     return Ok(Some(Frame {
                         w,
                         h,
                         data: Data::Pixels(data),
                         t,
                         at,
-                        jpeg,
+                        jpeg: Some(map.to_vec()),
                     }));
                 }
                 Err(e) => eprintln!("camera picture skipped: {e:#}"),

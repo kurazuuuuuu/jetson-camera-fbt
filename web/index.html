@@ -201,6 +201,7 @@ th small { display: block; color: var(--dim); font-size: 13px; }
   </div>
 </main>
 
+<script src="/msgpack.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -242,21 +243,21 @@ const SAY = {
 const NOW = new Set(["link", "camera", "wait"]);          // shown without delay
 const LAZY = new Set(["feet", "hidden", "dark", "slow"]); // often gone again in a moment
 
-const someone = () => !!s?.p?.length;
+const someone = () => !!s?.joints?.length;
 const headCut = () => s.eyes === false;
 const placed = () => s.aligned || s.residual_mm > 0;      // a position is in use
 
 /** Space below the feet as a share of the picture height; null without a person. */
 function footroom() {
-  const v = (s?.k || []).slice(15, 23).filter(q => q[2] > .3).map(q => q[1]);
+  const v = (s?.points || []).slice(15, 23).filter(q => q[2] > .3).map(q => q[1]);
   return v.length ? 1 - Math.max(...v) / s.h : null;
 }
 
 function feetState() {
   const room = footroom();
   if (room !== null && room < .01) return "feet";
-  if (s.p[15] && s.p[16]) return null;
-  return [15, 16].some(i => !s.p[i] && s.k[i]?.[1] > s.h * .95) ? "feet" : "hidden";
+  if (s.joints[15] && s.joints[16]) return null;
+  return [15, 16].some(i => !s.joints[i] && s.points[i]?.[1] > s.h * .95) ? "feet" : "hidden";
 }
 
 function judge(now) {
@@ -382,86 +383,58 @@ setInterval(() => { if (!document.hidden) tell(); }, 250);
 
 // ---------------------------------------------------------------- Stream
 
-let abort = null, packet = null;
-/** Records of [u32 length][json][u32 length][jpeg]; empty ones only show that the line is up. */
-async function stream(signal) {
-  const res = await fetch("/frames", { signal });
-  if (!res.ok) throw Error(res.status);
-  const rd = res.body.getReader();
-  let buf = new Uint8Array(0);
-  const take = async n => {
-    const parts = [buf];
-    let have = buf.length;
-    while (have < n) {
-      const { done, value } = await rd.read();
-      if (done) throw Error("closed");
-      heard = performance.now();
-      parts.push(value);
-      have += value.length;
-    }
-    const all = parts.length > 1 ? new Uint8Array(have) : buf;
-    if (parts.length > 1) { let at = 0; for (const p of parts) { all.set(p, at); at += p.length; } }
-    buf = all.subarray(n);
-    return all.subarray(0, n);
-  };
-  const part = async () => { const b = await take(4); return take(new DataView(b.buffer, b.byteOffset, 4).getUint32(0, true)); };
-  for (;;) {
-    const json = await part(), jpg = await part();
-    if (!json.length) continue;
-    fresh = performance.now();
-    packet = { json, jpg };   // an older one that was not drawn yet is dropped undecoded
+let socket = null, packet = null, tried = 0;
+/** Each message is {state, jpeg}, or null when there is nothing new but the line is up. */
+function connect() {
+  // An old connection may be dead without knowing it, so its end is not waited for.
+  if (socket) { socket.onmessage = socket.onclose = null; socket.close(); socket = null; }
+  // A hidden page must not keep the Jetson sending pictures.
+  if (document.hidden) return;
+  tried = performance.now();
+  const ws = socket = new WebSocket(`ws://${location.host}/frames`);
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = e => {
+    heard = performance.now();
+    const m = MessagePack.decode(e.data);
+    if (!m) return;
+    fresh = heard;
+    packet = m;   // an older one that was not drawn yet is dropped undecoded
     wake();
-  }
+  };
+  ws.onclose = () => setTimeout(() => { if (socket === ws) connect(); }, 1000);
 }
-
-(async () => {
-  for (;;) {
-    // A hidden page must not keep the Jetson encoding pictures.
-    while (document.hidden) await new Promise(r => document.addEventListener("visibilitychange", r, { once: true }));
-    abort = new AbortController();
-    try { await stream(abort.signal); } catch {}
-    abort.abort();
-    if (!document.hidden) await new Promise(r => setTimeout(r, 1000));
-  }
-})();
-// The server sends something every 2 s, so silence means a dead line that fetch would never notice.
-let tried = 0;
-setInterval(() => {
-  const now = performance.now();
-  if (!document.hidden && now - Math.max(heard, tried) > 6000) { tried = now; abort?.abort(); }
-}, 1000);
+connect();
+// The server sends something every 2 s, so silence means a dead line that nobody reports.
+setInterval(() => { if (performance.now() - Math.max(heard, tried) > 6000) connect(); }, 1000);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return abort?.abort();
-  heard = fresh = tried = performance.now();   // give the new connection its time
+  if (!document.hidden) heard = fresh = performance.now();   // give the new connection its time
+  connect();
 });
 
-// ---------------------------------------------------------------- Drawing: on new data only, at most 30 fps
+// ---------------------------------------------------------------- Drawing: on new data only
 
-let asked = 0, painted = 0, decoding = false, dirty = false;
+let asked = 0, decoding = false, dirty = false;
 function wake() { if (!asked && !document.hidden) asked = requestAnimationFrame(frame); }
 function redraw() { dirty = true; wake(); }
 
-function frame(t) {
+function frame() {
   asked = 0;
   if (decoding) return;
-  if (t - painted < 30) return wake();
-  painted = t;
   if (packet) return void show();
   if (dirty) { dirty = false; paint(); }
 }
 
 async function show() {
-  const { json, jpg } = packet;
+  const { state, jpeg } = packet;
   packet = null;
   decoding = true;
   try {
-    const t = JSON.parse(new TextDecoder().decode(json));
-    if (jpg.length) {
-      const b = await createImageBitmap(new Blob([jpg], { type: "image/jpeg" }));
+    if (jpeg) {
+      const b = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
       img?.close();
       img = b;
-    } else if (t.error) { img?.close(); img = null; }
-    s = t;
+    } else if (state.error) { img?.close(); img = null; }
+    s = state;
   } catch (e) { console.warn("bad frame", e); }
   decoding = dirty = false;
   paint();
@@ -517,12 +490,12 @@ function paintCamera() {
     return aim(g, r, q => [w - x - q[0] * W, y + q[1] * H], w, h);
   }
   if (img) g.drawImage(img, x, y, W, H);
-  const at = i => [x + s.k[i][0] * z, y + s.k[i][1] * z];
-  const sees = (i, min) => s.k[i]?.[2] >= min;
+  const at = i => [x + s.points[i][0] * z, y + s.points[i][1] * z];
+  const sees = (i, min) => s.points[i]?.[2] >= min;
   const groups = new Map([[BLUE, []], [null, []], [ORANGE, []]]), lost = [];
   for (const [a, b] of BONES) {
     if (!sees(a, .15) || !sees(b, .15)) continue;
-    (s.p[a] && s.p[b] ? groups.get(side(a, b)) : lost).push([at(a), at(b)]);
+    (s.joints[a] && s.joints[b] ? groups.get(side(a, b)) : lost).push([at(a), at(b)]);
   }
   lines(g, HANDS.filter(b => b.every(i => sees(i, .35))).map(b => b.map(at)), ["#ffd866", r]);
   lines(g, lost, ["#000a", 4 * r], ["#d5dadd", 2 * r, [2 * r, 6 * r]]);
@@ -566,7 +539,7 @@ function aim(g, r, at, w, h) {
 let yaw = .6, tilt = .15, centre = null, centred = 0;
 const ghosts = [];   // where a joint was last tracked, relative to the hips
 function paintRoom() {
-  const [g, w, h, r] = clear($("room")), P = s?.p || [], now = performance.now();
+  const [g, w, h, r] = clear($("room")), P = s?.joints || [], now = performance.now();
   const hip = P[11] && P[12] ? P[11].map((v, i) => (v + P[12][i]) / 2) : P.find(Boolean);
   // Follow the hips slowly; centring on every frame would shake the whole view with the noise.
   if (hip) {
@@ -616,7 +589,7 @@ function say(id, text, bad = false) { $(id).textContent = text; $(id).classList.
 const FAILED = "Jetsonに送れませんでした。もう一度試してください。";
 
 async function call(path, body) {
-  const post = body === undefined ? {} : { method: "POST", headers: { "X-Fbt": "1" }, body };
+  const post = body === undefined ? {} : { method: "POST", headers: { "X-Fbt": "1", "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const r = await fetch(path, { ...post, signal: AbortSignal.timeout(5000) });
   if (!r.ok) throw Error(`${path}: ${r.status}`);
   return r;
@@ -657,7 +630,7 @@ function number(form, input, out, key, lo, hi, unit, toServer) {
     if (key === "user_height" && v > 0 && v < 3) v *= 100;   // typed in metres
     if (!(v >= lo && v <= hi)) return say(out, `${lo}〜${hi} ${unit} の数字を入れてください。`, true);
     try {
-      const j = await (await call("/settings", `${key}=${toServer(v)}`)).json();
+      const j = await (await call("/settings", { [key]: toServer(v) })).json();
       $(input).blur();
       useSettings(j);
       near(j[key], toServer(v)) ? say(out, "保存しました。") : say(out, "保存できませんでした。", true);
@@ -672,14 +645,14 @@ number("f-fov", "fov", "o-fov", "hfov", 30, 150, "°", v => v);
 $("elbows").onclick = async () => {
   try {
     const want = conf?.elbows ? 0 : 1;
-    const j = await (await call("/settings", `elbows=${want}`)).json();
+    const j = await (await call("/settings", { elbows: want })).json();
     useSettings(j);
     j.elbows === want ? say("o-elbows", "保存しました。") : say("o-elbows", "保存できませんでした。", true);
   } catch { say("o-elbows", FAILED, true); }
 };
 
 $("again").onclick = async () => {
-  try { await call("/realign", ""); say("o-again", "探し直します。HMDを被って歩いてください。"); }
+  try { await call("/realign", null); say("o-again", "探し直します。HMDを被って歩いてください。"); }
   catch { say("o-again", FAILED, true); }
 };
 
@@ -754,7 +727,7 @@ async function watch() {
 $("go").onclick = async () => {
   $("go").disabled = true;
   verdict = null;
-  try { await call("/calibrate", ""); watch(); }
+  try { await call("/calibrate", null); watch(); }
   catch { say("o-lens", FAILED, true); $("go").disabled = false; }
 };
 

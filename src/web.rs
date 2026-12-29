@@ -30,11 +30,12 @@ use tokio::time::{sleep, sleep_until, timeout, Instant};
 const PAGE: &str = include_str!("../web/index.html");
 const BOARD: &str = include_str!("../web/board.html");
 const MSGPACK: &str = include_str!("../web/msgpack.min.js");
+const JS: &str = "text/javascript; charset=utf-8";
 const MAX_CONNECTIONS: usize = 16;
 /// Time between two pictures for a page.
 const PERIOD: Duration = Duration::from_millis(33);
 /// Bytes that may wait in the kernel for one page. More would be old pictures on a slow line.
-const SEND_BUFFER: usize = 256 * 1024;
+const SEND_BUFFER: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Settings {
@@ -134,6 +135,7 @@ struct Packet<'a> {
 enum Picture {
     /// As the camera sent it.
     Jpeg(Vec<u8>),
+    /// Only this case keeps the frame, so that its buffers are free again soon.
     Pixels(Frame),
 }
 
@@ -341,19 +343,21 @@ async fn serve(listener: std::net::TcpListener, shared: Arc<Shared>) -> std::io:
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades();
             // Ends at once for a WebSocket, which then has its own limits.
-            let _ = timeout(Duration::from_secs(60), serving).await;
+            let _ = timeout(Duration::from_secs(15), serving).await;
         });
     }
 }
-
-const JS: &str = "text/javascript; charset=utf-8";
 
 /// Checks every request.
 async fn guard(request: Request, next: Next) -> Response {
     let h = request.headers();
     // Browsers cannot send X-Fbt cross-site without a CORS preflight, which we refuse.
     let from_page = request.method() != Method::POST || h.contains_key("x-fbt");
-    if !from_page || !text(h, header::HOST).is_some_and(own_name) {
+    if !text(h, header::HOST).is_some_and(own_name) {
+        let msg = "この名前では開けません。JetsonのIPアドレスで開いてください。";
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if !from_page {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut r = next.run(request).await;
@@ -568,11 +572,13 @@ async fn watch(mut socket: WebSocket, mut latest: watch::Receiver<Latest>) {
         };
         let changed = tokio::select! {
             got = socket.recv() => match got {
-                None | Some(Err(_) | Ok(Message::Close(_))) => return,
-                Some(Ok(_)) => continue,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                // Our page never sends anything. Reading it all would keep the other pages waiting.
+                _ => return,
             },
             r = next => r.is_ok(),
         };
+        due = Instant::now() + PERIOD;
         let u = latest.borrow_and_update().clone().filter(|_| changed);
         let jpeg = jpeg(&u, 640, 70).await;
         // While nothing is new, nil shows the page that the line is up.
@@ -583,7 +589,6 @@ async fn watch(mut socket: WebSocket, mut latest: watch::Receiver<Latest>) {
         let Ok(bytes) = rmp_serde::to_vec_named(&packet) else {
             return;
         };
-        due = Instant::now() + PERIOD;
         let sent = socket.send(Message::Binary(bytes.into()));
         if !matches!(timeout(Duration::from_secs(5), sent).await, Ok(Ok(()))) {
             return;

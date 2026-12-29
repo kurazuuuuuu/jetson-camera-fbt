@@ -12,7 +12,7 @@ jetson = []
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # The preview. hyper and hyper-util are what axum is built on; its own `serve` has no time limits.
-axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "json"] }
+axum = { version = "0.8", default-features = false, features = ["ws", "json"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 rmp-serde = "1"

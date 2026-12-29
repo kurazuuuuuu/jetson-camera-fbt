@@ -16,26 +16,27 @@ Jetsonでの手順。機種と版は [README](../README.md#検証環境) を参�
 
 | 指定 | モデル | 特徴 |
 |---|---|---|
-| `--pose dla` (**普段使う方**) | RTMPose m (body26)、NVDLA 1基 | 速い。奥行きは出ない (HMDがある間は使わないので困らない) |
-| `--pose gpu` (指定しない時の既定) | RTMW3D-l、GPU | 遅いが、奥行きと手も出る |
+| `--pose body` (**既定、普段使う方**) | RTMPose m (body26)、GPU | カメラの全部の画像を使える。奥行きは出ない (HMDがある間は使わないので困らない) |
+| `--pose depth` | RTMW3D-l、GPU | 遅いが、奥行きが出る |
+| `--pose dla` | `body` と同じモデル、NVDLA 1基とCPU | `body` より遅い。比較用 |
 
 エンジンは作った機種でしか使えないので、別機種では作り直す。
 
-GPU用 (約30分):
+`body` と `dla` 用 (約20分、先に `fbt` を止める)。元のモデルの入手先は `tools/engine/build.sh` の先頭にある。NVDLA用は、動かない演算を置き換え、頭部を切り離して `.head` に書き出す。全部できてから古いファイルと置き換わる:
+
+    tools/engine/build.sh end2end.onnx models/m26_256
+
+`depth` 用 (約30分):
 
     trtexec --onnx=models/rtmw3d-l.onnx --fp16 --saveEngine=models/rtmw3d-l_fp16.engine
 
-NVDLA用 (数分)。元のモデルの入手先は `tools/engine/build.sh` の先頭にある。NVDLAで動かない演算を置き換え、頭部を切り離して `.head` に書き出す:
+Pythonの `onnx`、`onnxruntime`、`numpy` が必要。Jetsonに入れたくない時は、別のマシンで `ONNX_ONLY=1` を付けて2つの `.onnx` と `.head` だけを作り、最後の `trtexec` だけをJetsonで実行する。
 
-    tools/engine/build.sh end2end.onnx models/m26_256_dla_fp16
-
-Pythonの `onnx`、`onnxruntime`、`numpy` が必要。Jetsonに入れたくない時は、別のマシンで `ONNX_ONLY=1` を付けて `.onnx` と `.head` だけを作り、最後の `trtexec` だけをJetsonで実行する。
-
-重いx版に戻すには `--pose gpu --pose-gpu /mnt/nas/bench/engines/rtmw3d-x_fp16.engine`。
+重いx版を使うには `--pose depth --engine /mnt/nas/bench/engines/rtmw3d-x_fp16.engine`。違う種類のエンジンを渡すと、理由を出して止まる。
 
 速度の実測値は [hardware-notes.md](hardware-notes.md#処理速度)。
 
-エンジンの既定の場所は `src/main.rs` の `Args` にある (`/mnt/nas` 以下)。DLA用は、同じ場所に頭部の重み `.head` も必要。
+エンジンの既定の場所は `src/pose.rs` の `Network` にある (`/mnt/nas` 以下)。DLA用は、同じ場所に頭部の重み `.head` も必要。人の検出のエンジンは別で、`--det` で指定する (既定は `/mnt/nas/bench/engines/rtmdet_raw_fp16.engine`)。
 
 ## 起動オプション
 
@@ -47,18 +48,28 @@ Pythonの `onnx`、`onnxruntime`、`numpy` が必要。Jetsonに入れたくな�
 | `--demo` | 動画を実時間でループ再生 |
 | `--lan` | USB以外からの接続を許可 (カメラ映像が公開される) |
 | `--jpeg circuit\|cpu` | カメラのJPEGの展開。既定は専用回路で、失敗したらCPUが代わる ([hardware-notes.md](hardware-notes.md#usbカメラのmjpegの展開)) |
-| `--slots 1..3` | 同時に処理する画像の数。1で重ねない |
 | `--rate` | SteamVRへ送る毎秒の回数 (既定180) |
-| `--record ファイル` | 関節の座標とHMDの位置だけを記録 ([development.md](development.md)) |
+| `--record [メモ]` | 再生に必要な座標と設定を、`recordings/日時_メモ/` に記録。映像は入らない ([development.md](development.md#記録の再生)) |
 | `--frames N` | Nコマで止めて処理時間の内訳を出す |
 | `--alone` | 見張り役なしで動かす |
+
+## サービス
+
+普段はsystemdのサービスとして動かす。起動オプションは `deploy/fbt.service` に書く。入れる時と変えた時:
+
+    sudo install -m 644 deploy/fbt.service /etc/systemd/system/ && sudo systemctl daemon-reload
+
+    sudo systemctl start|stop|restart fbt
+    journalctl -u fbt -f
+
+電源を入れた時に自動で始めるのは、`sudo systemctl enable fbt` をした時だけ。
 
 ## 自動再起動と止め方
 
 カメラを使う時は、見張り役のプロセスが本体を子プロセスとして起動する。NVDLAの中で止まった推論は、プログラムの中からは終わらせられないため。
 
 - 本体が落ちるか15秒反応しないと、間を空けて起動し直す。1枚も処理できない起動が4回続いたらあきらめる
-- 起動し直した時は、`--record` などの出力を `名前-2.txt` のような別名で書き、前の記録を残す
+- 起動し直した時は、`--record` の記録も新しいフォルダになり、前の記録は残る
 - 止める時はCtrl-CかSIGTERMを1回送って待つ。推論を終えてから止まる。もう一度Ctrl-Cを押すと強制終了するが、NVDLAが固まることがある
 - `--frames` と動画ファイルの時、`--alone` を付けた時は、見張り役なしで動く
 

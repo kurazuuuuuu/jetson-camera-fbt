@@ -32,11 +32,12 @@ TensorRTとJPEG専用回路はfeature `jetson` (既定で有効) に分けてあ
 
 ### 記録の再生
 
-`--record ファイル` は関節の座標とHMDの位置だけを記録する (映像は残さない)。カメラもGPUも使わずに再生でき、3D化の変更を同じ動きで比べられる:
+`--record` は、関節、HMD、コントローラー、トラッカーの位置と、起動時の設定 (身長、体の比率、レンズを含む) を、1回の起動につき1つのフォルダに記録する。体の値が入るので公開しない。映像は入らない。`--pictures` も付けた時だけ、人が写った画像を `/dev/shm/fbt` に残すので、使い終わったら消す。カメラもGPUも使わずに再生でき、3D化の変更を同じ動きで比べられる:
 
-    FBT_REC=in.txt FBT_OUT=out.csv cargo test --release replay -- --ignored --nocapture
+    ./run.sh replay recordings/日時_メモ --out 出力先    # trackers.csv と joints.csv を書く
+    ./run.sh replay recordings/日時_メモ --check         # 記録した時と完全に同じ結果か確かめる
 
-作業ディレクトリに `lens.conf` が必要。身長は `fbt.conf`、体の比率は `body.conf` から読む。画像は1280x720に固定されている。
+`--body` で体の比率だけを変えられる。
 
 ### ドライバとの通信
 
@@ -80,7 +81,7 @@ SteamVRなしで、模擬vrserverと本物のドライバのコードをつな�
 | `CLAUDE.md` | 毎回必要で、コードからは分からないことだけ。短く保つ |
 | `.claude/rules/` | 一部のファイルにだけ関係すること。`paths:` に合うファイルを読んだ時だけ読み込まれる |
 | `.claude/settings.json` の hook | 例外なく毎回行うこと |
-| `.claude/settings.json` の deny | 取り返しがつかない操作 (git管理外のデータや未コミットの変更を消す、PRをマージする)。必要な時は人が実行する |
+| `.claude/settings.json` の deny | 取り返しがつかない操作 (git管理外のデータや未コミットの変更を消す)。必要な時は人が実行する |
 | `docs/` | 詳しい理由や手順。上の3つからはリンクだけする |
 
 - `hooks/format.py` 編集した `.rs` に `rustfmt` をかける。構文エラーはClaudeに返す

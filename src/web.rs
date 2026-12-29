@@ -25,6 +25,8 @@ pub struct Settings {
     pub cam_pitch: f32,
     /// 1 to send elbow trackers. Arms are too fast for them to be good.
     pub elbows: f32,
+    /// How far ahead of now trackers are sent, ms, to make up for the time until they are seen.
+    pub lead: f32,
 }
 
 impl Default for Settings {
@@ -35,18 +37,20 @@ impl Default for Settings {
             cam_height: 1.0,
             cam_pitch: 0.0,
             elbows: 0.0,
+            lead: 0.0,
         }
     }
 }
 
 impl Settings {
-    pub fn fields(&mut self) -> [(&'static str, &mut f32, f32, f32); 5] {
+    pub fn fields(&mut self) -> [(&'static str, &mut f32, f32, f32); 6] {
         [
             ("user_height", &mut self.user_height, 1.0, 2.3),
             ("hfov", &mut self.hfov, 30.0, 150.0),
             ("cam_height", &mut self.cam_height, 0.0, 3.0),
             ("cam_pitch", &mut self.cam_pitch, -60.0, 60.0),
             ("elbows", &mut self.elbows, 0.0, 1.0),
+            ("lead", &mut self.lead, 0.0, 50.0),
         ]
     }
 

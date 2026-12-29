@@ -559,7 +559,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         workers.answer(answer);
         let sent = Instant::now();
         if out.place.is_some() {
-            link.send(sent, arrived, &out.trackers.poses);
+            link.send(sent, arrived, s.lead / 1000.0, &out.trackers.poses);
         }
         if let Some(r) = &mut recorder {
             r.frame(&input, given, &out, sent);

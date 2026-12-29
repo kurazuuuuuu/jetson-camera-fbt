@@ -19,6 +19,8 @@ const VEL_TIME: f32 = 0.034;
 /// Share of the velocity used; rotation is noisier relative to its speed.
 const GAIN_POS: f32 = 1.0;
 const GAIN_ROT: f32 = 0.4;
+/// Speed, m/s, at which half of the lead is used. Without this it would make resting feet shake.
+const LEAD_SPEED: f32 = 0.1;
 /// Pictures come at least this far apart, s, even if two arrive at once.
 const STEP: f32 = 0.005;
 /// Faster than a person moves (m/s): the tracker was re-acquired or realigned, so jump.
@@ -35,6 +37,8 @@ struct Key {
     pose: Pose,
     vel: Pose,
     offset: Pose,
+    /// How far to run ahead of now, s.
+    lead: f32,
 }
 
 impl Key {
@@ -43,8 +47,15 @@ impl Key {
         let latency = self.since.saturating_duration_since(self.at).as_secs_f32();
         let ahead = after(self.at).min(latency.min(LATENCY) + HORIZON);
         let fade = (-after(self.since) / FADE).exp();
+        let square = self.vel[..3].iter().map(|v| v * v).sum::<f32>();
+        let lead = self.lead * square / (square + LEAD_SPEED * LEAD_SPEED);
         let mut p: Pose = std::array::from_fn(|i| {
-            let gain = if i < 3 { GAIN_POS } else { GAIN_ROT };
+            // Turning is not led: the angles are too noisy for it.
+            let (gain, ahead) = if i < 3 {
+                (GAIN_POS, ahead + lead)
+            } else {
+                (GAIN_ROT, ahead)
+            };
             self.pose[i] + gain * self.vel[i] * ahead + self.offset[i] * fade
         });
         let n = p[3..].iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -61,14 +72,15 @@ impl Key {
 pub struct Track(Option<Key>);
 
 impl Track {
-    /// `at` is when the picture arrived.
-    pub fn push(&mut self, now: Instant, at: Instant, mut pose: Pose) {
+    /// `at` is when the picture arrived; `lead` is how far ahead of now to show the pose, s.
+    pub fn push(&mut self, now: Instant, at: Instant, mut pose: Pose, lead: f32) {
         let mut key = Key {
             at,
             since: now,
             pose,
             vel: [0.0; 7],
             offset: [0.0; 7],
+            lead,
         };
         if let Some(k) = &self.0 {
             // q and -q are the same rotation; stay on the side we are on.
@@ -118,7 +130,12 @@ mod tests {
     fn moving(t: Instant, long: u64, step: u64, late: u64) -> Track {
         let mut k = Track::default();
         for at in (0..=long).step_by(step as usize) {
-            k.push(t + ms(at + late), t + ms(at), pose(at as f32 * 1e-3, Q));
+            k.push(
+                t + ms(at + late),
+                t + ms(at),
+                pose(at as f32 * 1e-3, Q),
+                0.0,
+            );
         }
         k
     }
@@ -143,7 +160,7 @@ mod tests {
         let mut k = moving(t, 480, 24, 8);
         let now = t + ms(512);
         let before = k.at(now).unwrap()[0];
-        k.push(now, t + ms(504), pose(0.48, Q));
+        k.push(now, t + ms(504), pose(0.48, Q), 0.0);
         assert!((k.at(now).unwrap()[0] - before).abs() < 1e-5);
     }
 
@@ -164,8 +181,27 @@ mod tests {
         // The next picture comes late, and its pose sooner.
         let now = t + ms(660);
         let before = k.at(now).unwrap()[0];
-        k.push(now, t + ms(632), pose(0.6, Q));
+        k.push(now, t + ms(632), pose(0.6, Q), 0.0);
         assert!((k.at(now).unwrap()[0] - before).abs() < 1e-5);
+    }
+
+    #[test]
+    fn lead_moves_what_moves() {
+        let t = Instant::now();
+        // From 1 m/s and 1 cm/s, where it would only be noise.
+        for (speed, want) in [(1.0, 0.03), (0.01, 0.0)] {
+            let mut k = moving(t, 480, 8, 8);
+            for at in (488..=1200).step_by(8) {
+                let x = 0.48 + (at - 480) as f32 * 1e-3 * speed;
+                // Switched on in the middle: fades in instead of jumping.
+                let (now, lead) = (t + ms(at + 8), if at < 800 { 0.0 } else { 0.03 });
+                let before = k.at(now).unwrap()[0];
+                k.push(now, t + ms(at), pose(x, Q), lead);
+                assert!((k.at(now).unwrap()[0] - before).abs() < 1e-5);
+            }
+            let x = 0.48 + 0.728 * speed;
+            assert!((k.at(t + ms(1208)).unwrap()[0] - x - want).abs() < 1e-3);
+        }
     }
 
     #[test]
@@ -180,12 +216,12 @@ mod tests {
     #[test]
     fn rejumps_sign_flips_and_expiry() {
         let (t, mut k) = (Instant::now(), Track::default());
-        let mut push = |at, p| k.push(t + ms(at), t + ms(at), p);
+        let mut push = |at, p| k.push(t + ms(at), t + ms(at), p, 0.0);
         push(0, pose(0.0, Q));
         push(25, pose(0.0, [0.0, 0.0, 0.0, -1.0]));
         push(50, pose(0.0, Q));
         assert!((k.at(t + ms(55)).unwrap()[6] - 1.0).abs() < 1e-5);
-        k.push(t + ms(75), t + ms(75), pose(3.0, Q));
+        k.push(t + ms(75), t + ms(75), pose(3.0, Q), 0.0);
         assert_eq!(k.at(t + ms(85)).unwrap()[0], 3.0);
         assert!(k.at(t + ms(300)).is_none());
     }

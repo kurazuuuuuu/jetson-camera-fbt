@@ -162,6 +162,15 @@ th small { display: block; color: var(--dim); font-size: 13px; }
           <p class="note" style="margin-top:12px">切り替えたら、SteamVRを再起動してVRChatのキャリブレーションをやり直してください。</p>
         </div>
       </details>
+      <details id="d-lead">
+        <summary>動きの先読み<span id="v-lead"></span></summary>
+        <form class="in" id="f-lead" novalidate>
+          <p>トラッカーが体より遅れて見えるときに増やします。止まるときに行き過ぎたり、動きがカクついたりするなら減らしてください。0 でオフ、試すなら 20 から。すぐに反映されます。</p>
+          <div class="field"><label for="lead">先読み</label><input id="lead" inputmode="numeric" autocomplete="off"> ms <button>保存</button></div>
+          <output id="o-lead"></output>
+          <p class="note" style="margin-top:12px">VRChatの「Tracker Motion Prediction」は、このトラッカーには効かないはずです。代わりにここで調整します。</p>
+        </form>
+      </details>
       <details id="d-driver">
         <summary>SteamVRドライバ<span id="v-driver"></span></summary>
         <div class="in">
@@ -623,6 +632,8 @@ function useSettings(j) {
   if (document.activeElement !== $("tall")) $("tall").value = cm;
   if (document.activeElement !== $("fov")) $("fov").value = +j.hfov.toFixed(1);
   put("v-tall", cm + " cm");
+  if (document.activeElement !== $("lead")) $("lead").value = j.lead;
+  put("v-lead", j.lead ? j.lead + " ms" : "オフ");
   put("v-elbows", j.elbows ? "オン" : "オフ");
   put("elbows", j.elbows ? "オフにする" : "オンにする");
   $("here").toggleAttribute("hidden", !found());
@@ -655,6 +666,7 @@ function number(form, input, out, key, lo, hi, unit, toServer) {
   $(input).oninput = () => say(out, "");
 }
 number("f-tall", "tall", "o-tall", "user_height", 100, 230, "cm", v => +(v / 100).toFixed(4));
+number("f-lead", "lead", "o-lead", "lead", 0, 50, "ms", v => Math.round(v));
 number("f-fov", "fov", "o-fov", "hfov", 30, 150, "°", v => v);
 
 $("elbows").onclick = async () => {

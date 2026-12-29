@@ -300,8 +300,9 @@ impl Link {
     }
 
     /// Hand over the poses of a new camera frame, in SteamVR raw space; the sending thread takes it
-    /// from there. `at` is when the picture arrived.
-    pub fn send(&mut self, now: Instant, at: Instant, poses: &[Option<Pose>; TRACKERS]) {
+    /// from there. `at` is when the picture arrived; `lead` is how far ahead of now to send
+    /// them, s.
+    pub fn send(&mut self, now: Instant, at: Instant, lead: f32, poses: &[Option<Pose>; TRACKERS]) {
         let mut out = self.out.lock().unwrap();
         out.peer = self
             .peer
@@ -309,7 +310,7 @@ impl Link {
             .map(|(p, _)| p);
         for (track, pose) in out.tracks.iter_mut().zip(poses) {
             if let Some(p) = pose {
-                track.push(now, at, *p);
+                track.push(now, at, *p, lead);
             }
         }
     }
@@ -430,7 +431,7 @@ mod tests {
         for _ in 0..200 {
             hmd = link.poll().iter().any(|p| p.devices[0].is_some());
             let now = Instant::now();
-            link.send(now, now, &slots(std::slice::from_ref(&t)));
+            link.send(now, now, 0.0, &slots(std::slice::from_ref(&t)));
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(link.connected() && hmd);

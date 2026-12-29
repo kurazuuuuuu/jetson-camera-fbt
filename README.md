@@ -6,11 +6,12 @@
 
 Jetson側 (初回は [docs/setup.md](docs/setup.md) の手順でビルドする):
 
-    ./run.sh --lan --pose dla --slots 3   # 普段の起動
-    ./run.sh                              # /dev/video0、GPU、USB接続のみ
-    ./run.sh -i 動画.mp4 --demo           # 録画をループ再生
+    sudo systemctl start fbt       # 普段の起動 (サービス。初回は docs/setup.md)
+    ./run.sh --lan --record        # 同じことを手で行う
+    ./run.sh                       # USB接続のみ、記録なし
+    ./run.sh -i 動画.mp4 --demo    # 録画をループ再生
 
-カメラを使う時は、止まったり落ちたりすると自動で起動し直す。終わる時はCtrl-Cを1回押して待つ。
+カメラを使う時は、止まったり落ちたりすると自動で起動し直す。終わる時は `sudo systemctl stop fbt`、手で起動した時はCtrl-Cを1回押して待つ。
 
 `--lan` はUSB以外からのWeb/ドライバ接続も許可する。**同じネットワークにカメラ映像が公開される**。
 
@@ -32,7 +33,7 @@ PC側:
 | 電力モード | 20W・6コア (`nvpmodel` のモード8)。初期設定は10W (モード5) なので変更が必要 |
 | CPU | NVIDIA Carmel (ARMv8.2) 6コア、このモードでは最大1.4 GHz |
 | GPU | Volta 384コア (Tensorコア48基)、最大1.1 GHz |
-| 推論専用回路 | NVDLA 2基、最大1.1 GHz (うち1基を `--pose dla` で使う) |
+| 推論専用回路 | NVDLA 2基、最大1.1 GHz (比較用の `--pose dla` だけが1基使う) |
 | メモリ | 8GB 128-bit LPDDR4x (CPUとGPUで共有) |
 | ソフトウェア | JetPack 5.1.8 (Jetson Linux 35.7、Ubuntu 20.04)、TensorRT 8.5.2。どちらもこの機種の最終版 |
 | カメラ | USBカメラ1台、MJPEG 1280x720 |

@@ -1,7 +1,7 @@
 //! Finds where the camera stands in SteamVR space, from the HMD's positions and the pixels at
 //! which the camera saw the eyes. Neither uses the network's depth, so the result is good to
 //! a few millimetres, and afterwards the HMD tells the true distance of the head in every frame.
-use crate::solve::V3;
+use crate::solve::{norm, sub, V3};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::time::{Duration, Instant};
@@ -24,6 +24,14 @@ const CLEARLY_BETTER: f64 = 0.8;
 const LAGS: usize = 12;
 const LAG_STEP: Duration = Duration::from_millis(20);
 const HISTORY: Duration = Duration::from_millis(400);
+/// The last packet is often older than the picture. For this long the HMD goes on as between the
+/// last two, and by no more than AHEAD_MAX, m; it may have jumped. Packets that arrive in a bunch
+/// count as sent PACKETS s apart.
+const AHEAD: Duration = Duration::from_millis(20);
+const AHEAD_MAX: f32 = 0.06;
+const PACKETS: f32 = 0.005;
+/// Longest gap between packets to look across.
+const HOLE: Duration = Duration::from_millis(100);
 /// Detection noise in units of the focal length (about 3 px), also the outlier threshold.
 const NOISE: f64 = 0.004;
 /// Worst accepted fit, same units.
@@ -617,13 +625,24 @@ impl Calib {
         })
     }
 
+    /// Where the HMD was, or probably was if the next packet is not here yet.
     fn hmd_at(&self, at: Instant) -> Option<V3> {
         let i = self.history.iter().rposition(|(t, _)| *t <= at)?;
         let (t0, a) = self.history[i];
         let Some(&(t1, b)) = self.history.get(i + 1) else {
-            return (at - t0 < Duration::from_millis(40)).then_some(a);
+            if at - t0 >= Duration::from_millis(40) {
+                return None;
+            }
+            let before = i.checked_sub(1).map(|i| self.history[i]);
+            let Some((t, b)) = before.filter(|(t, _)| t0 - *t <= HOLE) else {
+                return Some(a);
+            };
+            let d = sub(a, b);
+            let k = (at - t0).min(AHEAD).as_secs_f32() / (t0 - t).as_secs_f32().max(PACKETS);
+            let k = k.min(AHEAD_MAX / norm(d).max(1e-6));
+            return Some(std::array::from_fn(|i| a[i] + k * d[i]));
         };
-        if t1 - t0 > Duration::from_millis(100) {
+        if t1 - t0 > HOLE {
             return None;
         }
         let k = (at - t0).as_secs_f32() / (t1 - t0).as_secs_f32().max(1e-4);
@@ -839,6 +858,36 @@ mod tests {
                 let q = got.to_world()(cam.to_cam(p));
                 assert!(near(p, q, 0.03), "{yaw}: {p:?} {q:?} {got:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_hmd_goes_on_for_a_moment_after_the_last_packet() {
+        let t0 = Instant::now();
+        let ms = |v: f32| t0 + Duration::from_secs_f32(v / 1e3);
+        // Positions at these times, ms and m; then where the HMD is taken to be.
+        let at = |packets: &[(f32, f32)], t: f32| {
+            let mut c = Calib::new();
+            packets
+                .iter()
+                .for_each(|(t, x)| c.push_hmd(ms(*t), [*x, 1.6, 0.0]));
+            c.hmd_at(ms(t)).map(|p| p[0])
+        };
+        let near = |a: Option<f32>, b: f32| (a.unwrap() - b).abs() < 1e-5;
+        let steady = [(0.0, 0.0), (10.0, 0.01), (20.0, 0.02)];
+        for t in [5.0, 19.99, 20.0, 20.01, 28.0, 39.99] {
+            assert!(near(at(&steady, t), t / 1e3), "{t}");
+        }
+        // Not for long, and without a jump at the end.
+        assert!(near(at(&steady, 40.01), 0.04) && near(at(&steady, 59.0), 0.04));
+        assert!(at(&steady, 60.1).is_none());
+        // Too little to tell the speed.
+        assert!(near(at(&steady[..1], 9.0), 0.0) && at(&[], 9.0).is_none());
+        assert!(near(at(&[(0.0, 0.0), (101.0, 0.1)], 110.0), 0.1));
+        // Two at once, and one that jumped.
+        for packets in [[(10.0, 0.0), (10.0, 0.01)], [(0.0, 0.0), (10.0, 5.0)]] {
+            let (last, x) = (packets[1].1, at(&packets, 25.0).unwrap());
+            assert!((last..last + AHEAD_MAX + 1e-3).contains(&x), "{x}");
         }
     }
 

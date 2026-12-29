@@ -30,7 +30,8 @@ pub enum Work {
 pub struct Job {
     pub frame: Frame,
     pub work: Work,
-    /// Time from starting on this picture to handing it to the GPU, without the detector.
+    /// From the picture's arrival, or from when there was time for it, to handing it to the GPU,
+    /// without the detector.
     pub prep: Duration,
     pub detect: Option<Duration>,
     seq: u64,
@@ -73,7 +74,8 @@ const EMPTY_PAUSE: Duration = Duration::from_millis(80);
 
 impl Pace {
     fn measured_gpu(&mut self, d: Duration) {
-        let d = d.as_secs_f32();
+        // One that got stuck must not hold up the next ones for long.
+        let d = d.as_secs_f32().min(0.05);
         self.gpu += if self.gpu == 0.0 {
             d
         } else {
@@ -253,6 +255,7 @@ impl Feeder {
 
     fn prepare(&mut self, frame: Frame) -> Result<Ready> {
         let (mut slot, bbox) = self.ready.take().expect("wait() before push()");
+        let at = frame.at;
         let mut detect = None;
         let found = match bbox {
             Some(b) => Some((b, false)),
@@ -269,7 +272,8 @@ impl Feeder {
             .transpose()?;
         let end = Instant::now();
         self.queued = crop.map(|_| end);
-        let prep = (end - self.started).saturating_sub(detect.unwrap_or_default());
+        // Without the time that the camera took.
+        let prep = (end - self.started.max(at)).saturating_sub(detect.unwrap_or_default());
         self.pace.measured_prep(prep);
         self.seq += 1;
         Ok(Ready {

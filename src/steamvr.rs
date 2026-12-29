@@ -15,6 +15,8 @@ const MAGIC_HMD: u32 = u32::from_le_bytes(*b"FBTH");
 const FIRST_VERSION: u32 = 0x010000;
 const MAGIC_TRACKERS: u32 = u32::from_le_bytes(*b"FBTT");
 pub const TRACKERS: usize = 8;
+/// s.
+const GAP_TIME: f32 = 0.6;
 
 /// Loopback and the USB cable's subnet are always allowed; anything else needs --lan.
 pub fn peer_allowed(ip: IpAddr, lan: bool) -> bool {
@@ -211,8 +213,10 @@ pub struct Link {
     lan: bool,
     peer: Option<(SocketAddr, Instant)>,
     version: u32,
-    /// Longest recent silence between HMD packets, a measure of network trouble; decays.
+    /// Longest recent silence between HMD packets, a measure of network trouble; decays with
+    /// GAP_TIME since the last look.
     gap: Duration,
+    looked: Instant,
     out: Arc<Mutex<Output>>,
 }
 
@@ -235,6 +239,7 @@ impl Link {
             peer: None,
             version: 0,
             gap: Duration::ZERO,
+            looked: Instant::now(),
             out,
         })
     }
@@ -260,7 +265,9 @@ impl Link {
     pub fn poll(&mut self) -> Vec<Packet> {
         let mut out = vec![];
         let silent = self.peer.map_or(Duration::ZERO, |(_, t)| t.elapsed());
-        self.gap = self.gap.mul_f32(0.98).max(silent);
+        let since = std::mem::replace(&mut self.looked, Instant::now()).elapsed();
+        let left = (-since.as_secs_f32() / GAP_TIME).exp();
+        self.gap = self.gap.mul_f32(left).max(silent);
         // Bounded so that a flood cannot stall tracking.
         for _ in 0..256 {
             let Ok((now, from, n, buf)) = self.rx.try_recv() else {
@@ -293,8 +300,8 @@ impl Link {
     }
 
     /// Hand over the poses of a new camera frame, in SteamVR raw space; the sending thread takes it
-    /// from there.
-    pub fn send(&mut self, now: Instant, poses: &[Option<Pose>; TRACKERS]) {
+    /// from there. `at` is when the picture arrived.
+    pub fn send(&mut self, now: Instant, at: Instant, poses: &[Option<Pose>; TRACKERS]) {
         let mut out = self.out.lock().unwrap();
         out.peer = self
             .peer
@@ -302,7 +309,7 @@ impl Link {
             .map(|(p, _)| p);
         for (track, pose) in out.tracks.iter_mut().zip(poses) {
             if let Some(p) = pose {
-                track.push(now, *p);
+                track.push(now, at, *p);
             }
         }
     }
@@ -422,7 +429,8 @@ mod tests {
         let mut hmd = false;
         for _ in 0..200 {
             hmd = link.poll().iter().any(|p| p.devices[0].is_some());
-            link.send(Instant::now(), &slots(std::slice::from_ref(&t)));
+            let now = Instant::now();
+            link.send(now, now, &slots(std::slice::from_ref(&t)));
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(link.connected() && hmd);

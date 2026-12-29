@@ -5,8 +5,7 @@
       "Bash(git clean *)",
       "Bash(git * --hard*)",
       "Bash(git checkout -- *)",
-      "Bash(git stash drop *)",
-      "Bash(gh pr merge *)"
+      "Bash(git stash drop *)"
     ]
   },
   "hooks": {

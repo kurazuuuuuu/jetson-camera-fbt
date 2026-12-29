@@ -55,7 +55,7 @@ struct FbtEngine {
     std::vector<cudaEvent_t> done;             // per slot
     std::mutex submitting;
 
-    void load(const char* path, int slots, int dla_core) {
+    void load(const char* path, int slots) {
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("cannot open engine file");
         std::vector<char> blob((std::istreambuf_iterator<char>(f)), {});
@@ -65,11 +65,8 @@ struct FbtEngine {
         cu(cudaSetDevice(0), "cudaSetDevice");
         rt.reset(createInferRuntime(g_logger));
         if (!rt) throw std::runtime_error("createInferRuntime failed");
-        // Must come before deserialising; an engine built for the NVDLA runs on either core.
-        if (dla_core >= 0) {
-            if (dla_core >= rt->getNbDLACores()) throw std::runtime_error("no such NVDLA core");
-            rt->setDLACore(dla_core);
-        }
+        // Must come before deserialising. Changes nothing for engines built for the GPU.
+        rt->setDLACore(0);
         engine.reset(rt->deserializeCudaEngine(blob.data(), blob.size()));
         if (!engine) throw std::runtime_error("deserializeCudaEngine failed");
         ctx.reset(engine->createExecutionContext());
@@ -110,6 +107,15 @@ struct FbtEngine {
                 bindings[s].push_back(b.dev.back());
             }
         }
+        // The first inference on the GPU takes long. Not on the NVDLA: a signal may still end the
+        // process at once, and in the middle of an inference that hangs the NVDLA. build.sh gives
+        // engines for it, and only those, half-float inputs and outputs.
+        bool nvdla = false;
+        for (auto& b : io) nvdla |= b.half;
+        if (!nvdla) {
+            submit(0);
+            wait(0);
+        }
     }
 
     // Returns as soon as the work is queued behind the inferences already submitted.
@@ -142,12 +148,12 @@ struct FbtEngine {
 
 extern "C" {
 // Returns null on allocation failure only; check fbt_error() after loading. Errors are those of
-// the calling thread's last call. dla_core is -1 for GPU engines.
-FbtEngine* fbt_load(const char* path, int slots, int dla_core) {
+// the calling thread's last call.
+FbtEngine* fbt_load(const char* path, int slots) {
     auto* e = new (std::nothrow) FbtEngine;
     if (!e) return nullptr;
     g_err.clear();
-    try { e->load(path, slots, dla_core); } catch (const std::exception& x) { g_err = x.what(); }
+    try { e->load(path, slots); } catch (const std::exception& x) { g_err = x.what(); }
     return e;
 }
 void fbt_free(FbtEngine* e) { delete e; }

@@ -4,7 +4,7 @@
 #include <cstdint>
 
 extern "C" {
-void* fbt_load(const char*, int, int) {
+void* fbt_load(const char*, int) {
     static char none;
     return &none;
 }

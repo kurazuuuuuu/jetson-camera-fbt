@@ -9,7 +9,7 @@ struct Raw {
 }
 
 extern "C" {
-    fn fbt_load(path: *const c_char, slots: c_int, dla_core: c_int) -> *mut Raw;
+    fn fbt_load(path: *const c_char, slots: c_int) -> *mut Raw;
     fn fbt_free(e: *mut Raw);
     fn fbt_error() -> *const c_char;
     fn fbt_io_count(e: *const Raw) -> c_int;
@@ -52,6 +52,19 @@ unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 impl Tensor {
+    /// Without buffers, for tests.
+    #[cfg(test)]
+    pub fn shape(name: &str, dims: &[usize], is_input: bool, half: bool) -> Self {
+        Self {
+            name: name.into(),
+            dims: dims.into(),
+            is_input,
+            half,
+            ptr: vec![],
+            bytes: 0,
+        }
+    }
+
     /// The slot's buffer and its length in units of `T`, which must be what the engine uses.
     fn view<T>(&self, slot: &Slot, half: bool) -> (*mut T, usize) {
         assert_eq!(self.half, half, "{}: wrong number format", self.name);
@@ -71,12 +84,11 @@ pub fn separate_queues() {
 }
 
 impl Engine {
-    /// `dla` is the NVDLA core to run on, for engines built for it.
-    pub fn load(path: &Path, slots: usize, dla: Option<u8>) -> Result<(Self, Vec<Slot>)> {
+    pub fn load(path: &Path, slots: usize) -> Result<(Self, Vec<Slot>)> {
         let c = CString::new(path.to_str().context("non UTF-8 path")?)?;
         // SAFETY: valid C string; the pointer is checked and released in Drop.
         unsafe {
-            let raw = fbt_load(c.as_ptr(), slots as c_int, dla.map_or(-1, c_int::from));
+            let raw = fbt_load(c.as_ptr(), slots as c_int);
             if raw.is_null() {
                 bail!("out of memory");
             }

@@ -45,7 +45,7 @@ const EYES: f32 = 0.935;
 /// Wrist against its place behind the controller, m of depth. Controllers further than HAND_OFF from
 /// where the camera sees the wrist are lying somewhere or in the other hand.
 const HAND: f32 = 0.02;
-/// How far the depth of the elbow may then change in a frame, m.
+/// How far the depth of the elbow may then change within FRAME, m.
 const ELBOW: f32 = 0.05;
 const HAND_OFF: f32 = 0.12;
 /// Shoulders or hips this much too near, m, are in the wrong one of two possible places.
@@ -92,9 +92,14 @@ const BELOW: f32 = 0.01;
 /// Knees stay in front of the line from hip to ankle, m.
 const KNEE: f32 = 0.02;
 const KNEE_MIN: f32 = 0.01;
-/// How fast depth may change, m/s: when still, plus per m/s across the picture.
+/// How much depth may change within FRAME, m per s of it: when still, plus per m/s across the
+/// picture. It adds up like independent steps, with the root of the time, so that depth is
+/// corrected at the same speed whatever the number of pictures per second.
 const DEPTH_STILL: f32 = 0.4;
 const DEPTH_MOVE: f32 = 1.0;
+/// Time between pictures for which these were chosen, s. They came every 8 or 16 ms, and the longer
+/// ones counted more.
+const FRAME: f32 = 0.014;
 // Choice between mirror-image leg poses.
 /// A foot this many leg lengths from the hip may be standing.
 const REACH: f32 = 1.25;
@@ -430,7 +435,8 @@ impl Solver {
         }
         self.uv = Some(uv);
         let mut sd = [0.3f32; 12];
-        let grow = |sp: f32| dt * (DEPTH_STILL + DEPTH_MOVE * sp);
+        let step = (dt * FRAME).sqrt();
+        let grow = |sp: f32| step * (DEPTH_STILL + DEPTH_MOVE * sp);
         let pred: [V3; 12] = match (self.x, self.hmd) {
             (Some(mut x), Some(before)) => {
                 // The body follows the HMD, up and down less so the lower it is.
@@ -479,7 +485,7 @@ impl Solver {
             let seen = mul(ray[i + 9], p[2] / ray[i + 9][2]);
             if k[i + 9][2] > THR && norm(sub(p, seen)) < HAND_OFF {
                 (x[i + 4], pred[i + 4], sd[i + 4]) = (seen, seen, HAND);
-                sd[i + 2] = sd[i + 2].max(ELBOW);
+                sd[i + 2] = sd[i + 2].max(ELBOW * step / FRAME);
             }
         }
         for pass in 0..2 {
@@ -779,50 +785,65 @@ impl Solver {
 mod tests {
     use super::*;
 
-    /// Someone 1.7 m tall facing the camera 2.5 m away, left hand reaching out to it, then
-    /// drawn back. Returns the largest error of that elbow and of the shoulders, m.
-    fn reach(controller: bool) -> (f32, f32) {
-        let h = 1.7;
+    const H: f32 = 1.7;
+
+    /// Someone H tall who stands 2.5 m away and faces the camera, which is 1 m above the floor.
+    /// y points up.
+    fn person() -> [V3; 23] {
         let shape = Shape::default();
-        let mut s = Solver::new(shape);
+        let y = |v: f32| v - 1.0;
+        let (sh, hip, z) = (shape.shoulders / 2.0 * H, shape.hips / 2.0 * H, 2.6);
+        // The HMD in front of the shoulders.
+        let head = ((shape.head * H).powi(2) - 0.13f32.powi(2)).sqrt();
+        let ankle = shape.ankle * H;
+        let knee = ankle + (shape.shin * H).hypot(-0.03);
+        let hips = knee + shape.thigh * H;
+        let top = hips + shape.torso * H;
+        let mut p = [[0.0, y(top + head), 2.47]; 23];
+        for (i, side) in [(0, 1.0), (1, -1.0)] {
+            p[5 + i] = [side * sh, y(top), z];
+            p[7 + i] = [side * sh, y(top - 0.186 * H), z];
+            p[9 + i] = [side * sh, y(top - 0.332 * H), z];
+            p[11 + i] = [side * hip, y(hips), z];
+            p[13 + i] = [side * hip, y(knee), z - 0.03];
+            p[15 + i] = [side * hip, y(ankle), z];
+            let b = 17 + 3 * i;
+            p[b] = [side * hip, y(0.02), z - 0.15];
+            p[b + 1] = [side * (hip + 0.08), y(0.02), z - 0.13];
+            p[b + 2] = [side * hip, y(0.03), z + 0.06];
+        }
+        p
+    }
+
+    /// To camera space and back.
+    fn cam(p: V3) -> V3 {
+        [p[0], -p[1], p[2]]
+    }
+
+    fn step(s: &mut Solver, p: &[V3; 23], hands: [Option<V3>; 2], dt: f32) -> [Option<V3>; 23] {
+        let k = p.map(|p| [p[0] / p[2], -p[1] / p[2], 0.9]);
+        let at = Anchor {
+            hmd: cam(p[0]),
+            face: None,
+            hands,
+            up: [0.0, -1.0, 0.0],
+            height: 1.0,
+        };
+        s.step(&k, &at, H, 780.0, dt)
+    }
+
+    /// The left hand reaches out to the camera and is drawn back. Returns the largest error of that
+    /// elbow and of the shoulders, m.
+    fn reach(controller: bool) -> (f32, f32) {
+        let mut s = Solver::new(Shape::default());
         let (mut elbow, mut torso) = (0f32, 0f32);
         for n in 0..300 {
-            // y up, seen from 1 m above the floor.
             let a = 0.7 + 0.7 * (n as f32 * 0.04).sin();
-            let y = |v: f32| v - 1.0;
-            let (sh, hip, z) = (shape.shoulders / 2.0 * h, shape.hips / 2.0 * h, 2.6);
-            // The HMD in front of the shoulders.
-            let head = ((shape.head * h).powi(2) - 0.13f32.powi(2)).sqrt();
-            let ankle = shape.ankle * h;
-            let knee = ankle + (shape.shin * h).hypot(-0.03);
-            let hips = knee + shape.thigh * h;
-            let top = hips + shape.torso * h;
-            let mut p = [[0.0, y(top + head), 2.47]; 23];
-            for (i, side) in [(0, 1.0), (1, -1.0)] {
-                p[5 + i] = [side * sh, y(top), z];
-                p[7 + i] = [side * sh, y(top - 0.186 * h), z];
-                p[9 + i] = [side * sh, y(top - 0.332 * h), z];
-                p[11 + i] = [side * hip, y(hips), z];
-                p[13 + i] = [side * hip, y(knee), z - 0.03];
-                p[15 + i] = [side * hip, y(ankle), z];
-                let b = 17 + 3 * i;
-                p[b] = [side * hip, y(0.02), z - 0.15];
-                p[b + 1] = [side * (hip + 0.08), y(0.02), z - 0.13];
-                p[b + 2] = [side * hip, y(0.03), z + 0.06];
-            }
+            let mut p = person();
             let along = [0.0, -a.cos(), -a.sin()];
-            p[7] = add(p[5], mul(along, 0.186 * h));
-            p[9] = add(p[7], mul(along, 0.146 * h));
-            let k = p.map(|p| [p[0] / p[2], -p[1] / p[2], 0.9]);
-            let cam = |p: V3| [p[0], -p[1], p[2]];
-            let at = Anchor {
-                hmd: cam(p[0]),
-                face: None,
-                hands: [controller.then(|| cam(p[9])), None],
-                up: [0.0, -1.0, 0.0],
-                height: 1.0,
-            };
-            let out = s.step(&k, &at, h, 780.0, 0.022);
+            p[7] = add(p[5], mul(along, 0.186 * H));
+            p[9] = add(p[7], mul(along, 0.146 * H));
+            let out = step(&mut s, &p, [controller.then(|| cam(p[9])), None], 0.022);
             if n > 60 {
                 let off = |i: usize| norm(sub(out[i].unwrap(), cam(p[i])));
                 elbow = elbow.max(off(7));
@@ -830,6 +851,33 @@ mod tests {
             }
         }
         (elbow, torso)
+    }
+
+    /// How long a wrong depth of the knee takes to shrink to a third, s, with pictures `dt` apart.
+    fn settling(dt: f32) -> f32 {
+        let mut s = Solver::new(Shape::default());
+        let p = person();
+        let depth = |s: &mut Solver| step(s, &p, [None; 2], dt)[13].unwrap()[2];
+        let mut right = 0.0;
+        for _ in 0..(4.0 / dt) as usize {
+            right = depth(&mut s);
+        }
+        let x = s.x.as_mut().unwrap();
+        x[8] = mul(x[8], 1.0 + 0.08 / x[8][2]);
+        s.given = None;
+        let first = (depth(&mut s) - right).abs();
+        assert!(first > 0.04, "{first}");
+        (1..)
+            .find(|_| (depth(&mut s) - right).abs() < first / 3.0)
+            .unwrap() as f32
+            * dt
+    }
+
+    #[test]
+    fn depth_settles_alike_at_any_rate() {
+        let t = [0.004, 0.008, 0.012, 0.024].map(settling);
+        eprintln!("{t:?}");
+        assert!(t.iter().all(|v| (v / t[2] - 1.0).abs() < 0.25), "{t:?}");
     }
 
     #[test]

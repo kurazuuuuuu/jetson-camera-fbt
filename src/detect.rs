@@ -26,7 +26,7 @@ pub struct Detector {
 
 impl Detector {
     pub fn load(path: &Path) -> Result<Self> {
-        let (eng, mut slots) = Engine::load(path, 1, None)?;
+        let (eng, mut slots) = Engine::load(path, 1)?;
         let d = eng.input()?.dims.clone();
         ensure!(
             d.len() == 4 && d[2] == d[3],

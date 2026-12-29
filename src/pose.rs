@@ -1,26 +1,30 @@
-//! Pose of one person, from one of two networks:
-//! - RTMW3D on the GPU: 133 keypoints, image x/y plus root-relative depth.
-//! - RTMPose body26 on an NVDLA core and the CPU: body and feet, without depth.
-//!
-//! The first 23 keypoints are the same for both, and so is the range of their confidences.
+//! Pose of one person, from one of the networks in `Network`. The first 23 keypoints are the same for
+//! all of them, and so is the range of their confidences.
 use crate::capture::Frame;
 use crate::detect::Box4;
 use crate::head::{self, Head};
 use crate::image::{Crop, Norm};
-use crate::trt::{Engine, Running, Slot};
+use crate::trt::{Engine, Running, Slot, Tensor};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const NUM_KPTS: usize = 133;
+/// Keypoints of RTMW3D.
+const NUM_KPTS: usize = 133;
 /// Metres; from MMPose's SimCC3DLabel codec.
 const Z_RANGE: f32 = 2.1744869;
 const SPLIT: f32 = 2.0;
 const PADDING: f32 = 1.25;
-/// Output names of the x/y/z heads in the exports we know (RTMW3D-l, RTMW3D-x).
-const OUTPUTS: [[&str; 3]; 2] = [
-    ["simcc_x", "simcc_y", "simcc_z"],
-    ["output", "1554", "1556"],
+/// Output names of body26, and those of the exports of RTMW3D that we know (l and x). The third is the
+/// depth.
+const BODY: &[&str] = &["simcc_x", "simcc_y"];
+const DEPTH: [&[&str]; 2] = [
+    &["simcc_x", "simcc_y", "simcc_z"],
+    &["output", "1554", "1556"],
+];
+/// Where our keypoints are among those of body26.
+const HALPE26: [usize; 23] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 22, 24, 21, 23, 25,
 ];
 const NORM: Norm = Norm {
     order: [2, 1, 0],
@@ -38,11 +42,80 @@ pub struct Keypoint {
     pub score: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum Network {
+    /// RTMPose body26 on the GPU: body and feet of every picture. No depth, which matters only while
+    /// no headset is tracked
+    Body,
+    /// RTMW3D on the GPU: several times slower, with depth
+    Depth,
+    /// The network of `body` on an NVDLA core and the CPU: slower, to compare with
+    Dla,
+}
+
+impl Network {
+    /// Its engine, unless another one is asked for.
+    pub fn engine(self) -> &'static Path {
+        Path::new(match self {
+            Self::Body => "/mnt/nas/fbt/models/m26_256_gpu_fp16.engine",
+            Self::Depth => "/mnt/nas/fbt/models/rtmw3d-l_fp16.engine",
+            // The weights of its head are next to it, as .head.
+            Self::Dla => "/mnt/nas/fbt/models/m26_256_dla_fp16.engine",
+        })
+    }
+
+    /// Pictures under way at once. Two keep the network busy; three help if everything around the
+    /// network takes longer than the network.
+    pub fn slots(self) -> usize {
+        match self {
+            Self::Body | Self::Depth => 2,
+            Self::Dla => 3,
+        }
+    }
+
+    fn name(self) -> String {
+        let v = clap::ValueEnum::to_possible_value(&self).expect("none is skipped");
+        format!("--pose {}", v.get_name())
+    }
+}
+
 enum Kind {
-    /// RTMW3D and its output names.
-    Whole([&'static str; 3]),
-    /// Body26.
-    Body(Head),
+    /// The names of its outputs, which are rows of x, y and maybe z for each keypoint.
+    Rows(&'static [&'static str]),
+    /// The outputs of the head come from the CPU.
+    Cut(Head),
+}
+
+/// Which network has these inputs and outputs, their names as in `Kind`, and the width and height of
+/// its picture.
+fn recognise(io: &[Tensor]) -> Option<(Network, &'static [&'static str], [usize; 2])> {
+    let i = io.iter().find(|t| t.is_input)?;
+    let [1, 3, h, w] = i.dims[..] else {
+        return None;
+    };
+    let mut out = io.iter().filter(|t| !t.is_input);
+    if i.half {
+        let only = out.next().filter(|t| t.half && out.next().is_none())?;
+        let fits = only.dims == [1, head::CHANNELS, h / 32, w / 32];
+        return fits.then_some((Network::Dla, &[], [w, h]));
+    }
+    let rows = |name: &str| {
+        let t = io.iter().find(|t| !t.is_input && t.name == name)?;
+        match t.dims[..] {
+            [1, keypoints, bins] if !t.half => Some((keypoints, bins)),
+            _ => None,
+        }
+    };
+    let has = |names: &[&str], n: usize| {
+        let sides = [Some((n, w * 2)), Some((n, h * 2))];
+        [names[0], names[1]].map(rows) == sides
+            && names[2..].iter().all(|z| rows(z).is_some_and(|z| z.0 == n))
+    };
+    if has(BODY, 26) {
+        return Some((Network::Body, BODY, [w, h]));
+    }
+    let names = DEPTH.into_iter().find(|o| has(o, NUM_KPTS))?;
+    Some((Network::Depth, names, [w, h]))
 }
 
 pub struct PoseNet {
@@ -103,58 +176,33 @@ fn depth_from_bin(bin: f32, bins: usize) -> f32 {
 }
 
 impl PoseNet {
-    /// Body26 on an NVDLA core. The weights of its head are next to the engine, as `.head`.
-    pub fn load_dla(path: &Path, core: u8, slots: usize) -> Result<(Self, Vec<Slot>)> {
-        let (eng, slots) = Engine::load(path, slots, Some(core))?;
-        let i = eng.input()?;
+    /// `network` is what the engine has to be.
+    pub fn load(path: &Path, network: Network) -> Result<(Self, Vec<Slot>)> {
+        let (eng, slots) = Engine::load(path, network.slots())?;
+        let (want, file) = (network.name(), path.display());
+        let (found, names, [w, h]) = recognise(&eng.io).with_context(|| {
+            let io: Vec<_> = eng.io.iter().map(|t| (&t.name, &t.dims)).collect();
+            format!("{file} is not a network for {want}, but one with {io:?}")
+        })?;
         ensure!(
-            i.half && i.dims.len() == 4 && i.dims[1] == 3,
-            "unexpected pose input {:?}",
-            i.dims
+            found == network,
+            "{file} is for {}, not for {want}",
+            found.name()
         );
-        let (h, w) = (i.dims[2], i.dims[3]);
-        let o = eng.only_output()?;
-        ensure!(
-            o.half && o.dims == [1, head::CHANNELS, h / 32, w / 32],
-            "unexpected pose output {:?}",
-            o.dims
-        );
-        let cells = (h / 32) * (w / 32);
-        let kind = Kind::Body(Head::load(
-            &path.with_extension("head"),
-            cells,
-            w * 2,
-            h * 2,
-        )?);
+        let kind = match network {
+            Network::Dla => {
+                let cells = (h / 32) * (w / 32);
+                let head = path.with_extension("head");
+                Kind::Cut(Head::load(&head, cells, w * 2, h * 2)?)
+            }
+            Network::Body | Network::Depth => Kind::Rows(names),
+        };
         Ok((Self { eng, kind, w, h }, slots))
     }
 
-    /// RTMW3D on the GPU.
-    pub fn load(path: &Path, slots: usize) -> Result<(Self, Vec<Slot>)> {
-        let (eng, slots) = Engine::load(path, slots, None)?;
-        let d = eng.input()?.dims.clone();
-        ensure!(d.len() == 4, "unexpected pose input {d:?}");
-        let (h, w) = (d[2], d[3]);
-        let out = *OUTPUTS
-            .iter()
-            .find(|o| o.iter().all(|n| eng.output(n).is_ok()))
-            .context("not a known RTMW3D export")?;
-        let bins = |n: &str| -> Result<usize> {
-            let t = eng.output(n)?;
-            ensure!(
-                t.dims.len() == 3 && t.dims[1] == NUM_KPTS,
-                "unexpected shape for {n}: {:?}",
-                t.dims
-            );
-            Ok(t.dims[2])
-        };
-        ensure!(
-            bins(out[0])? == w * 2 && bins(out[1])? == h * 2,
-            "x/y outputs do not match input size"
-        );
-        bins(out[2])?;
-        let kind = Kind::Whole(out);
-        Ok((Self { eng, kind, w, h }, slots))
+    /// Whether it tells depths.
+    pub fn depth(&self) -> bool {
+        matches!(self.kind, Kind::Rows([_, _, _]))
     }
 
     /// Copies the person into the slot's input.
@@ -167,8 +215,8 @@ impl PoseNet {
         };
         let (w, h) = (self.w, self.h);
         match self.kind {
-            Kind::Whole(_) => f.crop_to_chw(c, w, h, &NORM, self.eng.input_mut(slot))?,
-            Kind::Body(_) => f.crop_to_half(c, w, h, &NORM, self.eng.input_half(slot))?,
+            Kind::Rows(_) => f.crop_to_chw(c, w, h, &NORM, self.eng.input_mut(slot))?,
+            Kind::Cut(_) => f.crop_to_half(c, w, h, &NORM, self.eng.input_half(slot))?,
         }
         Ok(c)
     }
@@ -190,21 +238,23 @@ impl PoseNet {
         let slot = self.eng.wait(p.run)?;
         let done = Instant::now();
         let k = match &self.kind {
-            Kind::Whole(out) => {
-                let [x, y, z] = [
-                    self.eng.output(out[0])?,
-                    self.eng.output(out[1])?,
-                    self.eng.output(out[2])?,
-                ];
-                let nz = z.dims[2];
-                let [x, y, z] = [x, y, z].map(|t| self.eng.data(t, &slot));
-                let mut k = self.locate(p.crop, x, y);
-                for (k, z) in k.iter_mut().zip(z.chunks(nz)) {
-                    k.z = depth_from_bin(soft_peak(z), nz);
+            Kind::Rows(names) => {
+                let rows = |i: usize| -> Result<_> {
+                    let t = self.eng.output(names[i])?;
+                    Ok((self.eng.data(t, &slot), t.dims[2]))
+                };
+                let mut k = self.locate(p.crop, rows(0)?.0, rows(1)?.0);
+                if self.depth() {
+                    let (z, bins) = rows(2)?;
+                    for (k, z) in k.iter_mut().zip(z.chunks(bins)) {
+                        k.z = depth_from_bin(soft_peak(z), bins);
+                    }
+                    k
+                } else {
+                    HALPE26.map(|i| k[i]).to_vec()
                 }
-                k
             }
-            Kind::Body(head) => {
+            Kind::Cut(head) => {
                 let (x, y) = head.run(self.eng.data_half(self.eng.only_output()?, &slot));
                 self.locate(p.crop, &x, &y)
             }
@@ -264,14 +314,44 @@ mod tests {
         assert!((depth_from_bin(576.0, 576) - Z_RANGE).abs() < 1e-6);
     }
 
-    /// Needs the Jetson with an idle NVDLA core 1, and FBT_JPEG, a directory with 1280x720 pictures of a
-    /// person.
+    #[test]
+    fn networks_are_told_apart() {
+        let input = |half| Tensor::shape("input", &[1, 3, 256, 192], true, half);
+        let out = |name, dims: &[usize]| Tensor::shape(name, dims, false, false);
+        let rows = |k| [("simcc_x", 384), ("simcc_y", 512)].map(|(n, b)| out(n, &[1, k, b]));
+        let find = |io: Vec<Tensor>| recognise(&io).map(|r| (r.0, r.1.len(), r.2));
+        let gpu = |mut io: Vec<Tensor>| {
+            io.push(input(false));
+            find(io)
+        };
+        assert_eq!(gpu(rows(26).into()), Some((Network::Body, 2, [192, 256])));
+        let whole = |k| rows(133).into_iter().chain([out("simcc_z", &[1, k, 576])]);
+        assert_eq!(
+            gpu(whole(133).collect()),
+            Some((Network::Depth, 3, [192, 256]))
+        );
+        let cut = || Tensor::shape("tokens", &[1, 26, 8, 6], false, true);
+        assert_eq!(
+            find(vec![input(true), cut()]),
+            Some((Network::Dla, 0, [192, 256]))
+        );
+        // Another number of keypoints or bins, no picture, one output too many.
+        assert!(gpu(rows(17).into()).is_none() && gpu(whole(26).collect()).is_none());
+        assert!(gpu(vec![
+            out("simcc_x", &[1, 26, 384]),
+            out("simcc_y", &[1, 26, 384])
+        ])
+        .is_none());
+        assert!(find(rows(26).into()).is_none());
+        assert!(find(vec![input(true), cut(), cut()]).is_none());
+    }
+
+    /// Needs the Jetson, and FBT_JPEG, a directory with 1280x720 pictures of a person.
     #[test]
     #[ignore]
     fn circuit_gives_the_same_pose() {
         use crate::{capture::Data, detect::Detector, hwjpeg, jpeg};
-        let (net, mut slots) =
-            PoseNet::load_dla(Path::new("models/m26_256_dla_fp16.engine"), 1, 1).unwrap();
+        let (net, mut slots) = PoseNet::load(Network::Body.engine(), Network::Body).unwrap();
         let mut det =
             Detector::load(Path::new("/mnt/nas/bench/engines/rtmdet_raw_fp16.engine")).unwrap();
         let (hw, mut sw) = (

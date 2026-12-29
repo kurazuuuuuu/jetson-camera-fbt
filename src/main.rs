@@ -49,12 +49,6 @@ enum Jpeg {
     Cpu,
 }
 
-#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
-enum Unit {
-    Gpu,
-    Dla,
-}
-
 #[derive(clap::Subcommand)]
 enum Command {
     /// Run a recording through the solver of this program, without camera, network or SteamVR
@@ -72,19 +66,12 @@ struct Args {
     input: String,
     #[arg(long, default_value = "/mnt/nas/bench/engines/rtmdet_raw_fp16.engine")]
     det: PathBuf,
-    /// Where the pose network runs. gpu: RTMW3D, with depth and hands. dla: RTMPose body26 on an
-    /// NVDLA core, faster, but without depth, which matters only while no headset is tracked
-    #[arg(long, value_enum, default_value = "gpu")]
-    pose: Unit,
-    /// Engine for --pose gpu
-    #[arg(long, default_value = "/mnt/nas/fbt/models/rtmw3d-l_fp16.engine")]
-    pose_gpu: PathBuf,
-    /// Engine for --pose dla, with the weights of its head next to it as .head
-    #[arg(long, default_value = "/mnt/nas/fbt/models/m26_256_dla_fp16.engine")]
-    pose_dla: PathBuf,
-    /// NVDLA core for --pose dla
-    #[arg(long, default_value_t = 0)]
-    dla_core: u8,
+    /// The pose network
+    #[arg(long, value_enum, default_value = "body")]
+    pose: pose::Network,
+    /// Another engine for it, built on this machine
+    #[arg(long)]
+    engine: Option<PathBuf>,
     /// What decodes the camera's JPEG pictures. circuit: the Jetson's own circuit and the GPU,
     /// which spares the CPU. The CPU takes over if that fails
     #[arg(long, value_enum, default_value = "circuit")]
@@ -134,10 +121,6 @@ struct Args {
     /// Megabytes that all pictures in /dev/shm/fbt together may take
     #[arg(long, default_value_t = 1000)]
     pictures_mb: usize,
-    /// Pictures under way at once: 2 keeps the network busy, 1 crops with the previous pose, 3
-    /// helps if preparing a picture takes longer than the network
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
-    slots: u8,
     /// Run without the process that watches this one and starts it again when it fails
     #[arg(long)]
     alone: bool,
@@ -370,12 +353,12 @@ fn settings(a: &Args) -> web::Settings {
     s
 }
 
+fn engine(a: &Args) -> &Path {
+    a.engine.as_deref().unwrap_or(a.pose.engine())
+}
+
 /// What a recording should know about where it comes from.
 fn about(a: &Args, memo: &str, previous: Option<String>, reason: Option<String>) -> About {
-    let net = match a.pose {
-        Unit::Gpu => &a.pose_gpu,
-        Unit::Dla => &a.pose_dla,
-    };
     let mut out = vec![
         ("memo", memo.to_string()),
         ("previous", previous.unwrap_or_default()),
@@ -383,8 +366,11 @@ fn about(a: &Args, memo: &str, previous: Option<String>, reason: Option<String>)
     ];
     out.extend(session::PROGRAM.map(|(k, v)| (k, v.to_string())));
     for (keys, p) in [
-        (["network", "network_bytes", "network_date"], net),
-        (["detector", "detector_bytes", "detector_date"], &a.det),
+        (["network", "network_bytes", "network_date"], engine(a)),
+        (
+            ["detector", "detector_bytes", "detector_date"],
+            a.det.as_path(),
+        ),
     ] {
         let file = std::fs::metadata(p).ok();
         let date = file.as_ref().and_then(|m| m.modified().ok());
@@ -399,7 +385,7 @@ fn about(a: &Args, memo: &str, previous: Option<String>, reason: Option<String>)
     out.push(("input", a.input.clone()));
     out.push(("mode", format!("{}x{}{fps}", a.width, a.height)));
     // How long a picture takes depends on these.
-    out.push(("slots", a.slots.to_string()));
+    out.push(("slots", a.pose.slots().to_string()));
     let jpeg = a.jpeg.to_possible_value();
     out.push(("jpeg", jpeg.map_or(String::new(), |v| v.get_name().into())));
     out.push(("rate", a.rate.to_string()));
@@ -433,31 +419,6 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         camera: calib::CamPose::parse(&placed),
     };
     let mut tracking = tracking::Tracking::new(setup);
-    let (mut recorder, mut pictures) = (None, None);
-    if let Some(memo) = &a.record {
-        let [name, previous, reason] = supervise::recording();
-        let name = name.unwrap_or_else(|| new_name(memo));
-        let dir = recordings(&a).join(&name);
-        let about = about(&a, memo.as_deref().unwrap_or_default(), previous, reason);
-        let start = session::Start {
-            setup,
-            settings: *shared.settings.lock().unwrap(),
-            lens: *shared.lens.lock().unwrap(),
-        };
-        let depth = a.pose == Unit::Gpu;
-        recorder = Some(record::Recorder::new(
-            disk.clone(),
-            dir,
-            about,
-            start,
-            depth,
-            started,
-        ));
-        if a.pictures {
-            let (place, max) = (Path::new(pictures::PLACE), a.pictures_mb * 1_000_000);
-            pictures = Some(pictures::Pictures::new(place, &name, max));
-        }
-    }
     let osc = a
         .osc
         .as_deref()
@@ -473,10 +434,31 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         );
     }
     let det = detect::Detector::load(&a.det)?;
-    let (net, slots) = match a.pose {
-        Unit::Gpu => pose::PoseNet::load(&a.pose_gpu, a.slots.into())?,
-        Unit::Dla => pose::PoseNet::load_dla(&a.pose_dla, a.dla_core, a.slots.into())?,
-    };
+    let (net, slots) = pose::PoseNet::load(engine(&a), a.pose)?;
+    let (mut recorder, mut pictures) = (None, None);
+    if let Some(memo) = &a.record {
+        let [name, previous, reason] = supervise::recording();
+        let name = name.unwrap_or_else(|| new_name(memo));
+        let dir = recordings(&a).join(&name);
+        let about = about(&a, memo.as_deref().unwrap_or_default(), previous, reason);
+        let start = session::Start {
+            setup,
+            settings: *shared.settings.lock().unwrap(),
+            lens: *shared.lens.lock().unwrap(),
+        };
+        recorder = Some(record::Recorder::new(
+            disk.clone(),
+            dir,
+            about,
+            start,
+            net.depth(),
+            started,
+        ));
+        if a.pictures {
+            let (place, max) = (Path::new(pictures::PLACE), a.pictures_mb * 1_000_000);
+            pictures = Some(pictures::Pictures::new(place, &name, max));
+        }
+    }
     let net = Arc::new(net);
     supervise::must_finish();
 
@@ -519,7 +501,6 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         }
         n += 1;
         let arrived = frame.at;
-        let packets = link.poll();
 
         log(&mut t_prep, job.prep.as_secs_f32() * 1e3);
         if let Some(d) = job.detect {
@@ -551,6 +532,8 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
             }
         }
         supervise::worked();
+        // Not before the pose is there: the newer the HMD's position, the better.
+        let packets = link.poll();
         let s = *shared.settings.lock().unwrap();
         let input = tracking::Input {
             at: arrived,
@@ -576,7 +559,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         workers.answer(answer);
         let sent = Instant::now();
         if out.place.is_some() {
-            link.send(sent, &out.trackers.poses);
+            link.send(sent, arrived, &out.trackers.poses);
         }
         if let Some(r) = &mut recorder {
             r.frame(&input, given, &out, sent);

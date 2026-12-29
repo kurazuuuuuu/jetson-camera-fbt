@@ -96,14 +96,14 @@ fn crop<P: Put, I: Iterator<Item = P>>(
     n: &Norm,
     bands: impl FnOnce(usize) -> I,
 ) {
-    let xs = Axis::new(c.x0, c.step, w, f.1);
-    let ys = Axis::new(c.y0, c.step, h, f.2);
+    let xs = axis(c.x0, c.step, w, f.1);
+    let ys = axis(c.y0, c.step, h, f.2);
     let scale = [1.0 / n.std[0], 1.0 / n.std[1], 1.0 / n.std[2]];
     // Latency counts here, so spread the rows over a few threads.
     let rows = h.div_ceil(THREADS);
     std::thread::scope(|sc| {
         for (i, out) in bands(rows * w).enumerate() {
-            let (xs, ys) = (&xs, &ys.at[i * rows..]);
+            let (xs, ys) = (&xs, &ys[i * rows..]);
             let work = move || band(f, xs, ys, n, scale, out);
             if (i + 1) * rows >= h {
                 work();
@@ -116,12 +116,7 @@ fn crop<P: Put, I: Iterator<Item = P>>(
 
 const THREADS: usize = 4;
 
-/// What the output needs along x or y. The 3x3 points are the same three in every row and column, so
-/// both directions can be summed one after the other.
-struct Axis {
-    at: Vec<Taps>,
-}
-
+/// What one row or column of the output needs along y or x.
 struct Taps {
     /// First pixel of the frame, and the weights from there on.
     first: usize,
@@ -130,41 +125,39 @@ struct Taps {
     inside: f32,
 }
 
-impl Axis {
-    fn new(origin: f32, step: f32, len: usize, frame: usize) -> Self {
-        let taps = |i: usize| {
-            let mut t = Taps {
-                first: 0,
-                weights: vec![],
-                inside: 0.0,
-            };
-            for k in [-1.0, 0.0, 1.0] {
-                let s = origin + (i as f32 + k / 3.0) * step;
-                let (p, f) = (s.floor(), s - s.floor());
-                if p < 0.0 || p as usize + 1 >= frame {
-                    continue;
-                }
-                if t.weights.is_empty() {
-                    t.first = p as usize;
-                }
-                let p = p as usize - t.first;
-                t.weights.resize(p + 2, 0.0);
-                t.weights[p] += 1.0 - f;
-                t.weights[p + 1] += f;
-                t.inside += 1.0;
-            }
-            t
+/// The needs of all rows or columns. The 3x3 points are the same three in every row and column, so
+/// both directions can be summed one after the other.
+fn axis(origin: f32, step: f32, len: usize, frame: usize) -> Vec<Taps> {
+    let taps = |i: usize| {
+        let mut t = Taps {
+            first: 0,
+            weights: vec![],
+            inside: 0.0,
         };
-        Self {
-            at: (0..len).map(taps).collect(),
+        for k in [-1.0, 0.0, 1.0] {
+            let s = origin + (i as f32 + k / 3.0) * step;
+            let (p, f) = (s.floor(), s - s.floor());
+            if p < 0.0 || p as usize + 1 >= frame {
+                continue;
+            }
+            if t.weights.is_empty() {
+                t.first = p as usize;
+            }
+            let p = p as usize - t.first;
+            t.weights.resize(p + 2, 0.0);
+            t.weights[p] += 1.0 - f;
+            t.weights[p + 1] += f;
+            t.inside += 1.0;
         }
-    }
+        t
+    };
+    (0..len).map(taps).collect()
 }
 
 /// The output rows `ys`, as many as fit into `out`.
-fn band<P: Put>(f: Picture, xs: &Axis, ys: &[Taps], n: &Norm, scale: [f32; 3], mut out: P) {
+fn band<P: Put>(f: Picture, xs: &[Taps], ys: &[Taps], n: &Norm, scale: [f32; 3], mut out: P) {
     let (data, fw, _) = f;
-    let w = xs.at.len();
+    let w = xs.len();
     let ys = &ys[..out.len() / w];
     let used = || ys.iter().filter(|t| t.inside > 0.0);
     let top = used().next().map_or(0, |t| t.first);
@@ -173,7 +166,7 @@ fn band<P: Put>(f: Picture, xs: &Axis, ys: &[Taps], n: &Norm, scale: [f32; 3], m
     let mut sums = Vec::with_capacity((end - top) * w);
     for y in top..end {
         let row = &data[y * fw * 4..][..fw * 4];
-        sums.extend(xs.at.iter().map(|t| {
+        sums.extend(xs.iter().map(|t| {
             let mut v = [0.0; 3];
             let pixels = row[t.first * 4..].chunks_exact(4);
             for (p, weight) in pixels.zip(&t.weights) {
@@ -196,7 +189,7 @@ fn band<P: Put>(f: Picture, xs: &Axis, ys: &[Taps], n: &Norm, scale: [f32; 3], m
             }
         }
         for (x, v) in line.iter().enumerate() {
-            let outside = n.pad * (9.0 - t.inside * xs.at[x].inside);
+            let outside = n.pad * (9.0 - t.inside * xs[x].inside);
             let v = std::array::from_fn(|k| ((v[k] + outside) / 9.0 - n.mean[k]) * scale[k]);
             out.put(y * w + x, v);
         }
@@ -224,7 +217,7 @@ mod tests {
         let c = Crop {
             x0: -3.3,
             y0: -4.1,
-            step: 0.97,
+            step: 2.9,
         };
         let n = Norm {
             order: [2, 1, 0],

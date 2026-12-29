@@ -23,6 +23,8 @@
 | `main.rs` | 引数、メインループ | |
 | `record.rs`, `session.rs` | 記録 (`--record`) と、起動時の条件 | |
 | `replay.rs` | 記録の再生 (`fbt replay`) | |
+| `pictures.rs` | カメラの画像を一時的に残す (`--record --pictures`) | |
+| `testrun.rs` | テスト用の、カメラの前を歩く人 | |
 | `supervise.rs` | 見張り役。本体を子プロセスで動かし、落ちるか止まったら起動し直す。見張り役が強制終了された時に本体も終わるのはLinuxだけ (`prctl`) | |
 | `capture.rs` | GStreamerからのフレーム取得 | V4L2 / CSI / nvvidconv |
 | `hwjpeg.rs`, `shim/nvjpg.cpp`, `shim/crop.cu` | JPEG専用回路での展開と、GPUでの切り出し。feature `jetson` が無効なら `shim/no_jetson.cpp` | NVJPG / CUDA |
@@ -33,6 +35,7 @@
 | `head.rs`, `shim/head.cpp` | DLA用モデルの後段をCPUで計算 | arm64 (fp16) |
 | `trt.rs`, `shim/trt.cpp` | TensorRTの薄いラッパー。feature `jetson` が無効なら `shim/no_jetson.cpp` | CUDA / TensorRT |
 | `pipeline.rs` | 上の処理を重ねる。誰もいない間は毎秒約10回だけ人を探す | |
+| `tracking.rs` | 姿勢推定の後の処理をまとめる。本番と記録の再生が同じものを使う | |
 | `filter.rs` | 1〜2フレームだけ飛んだ検出を3D化の前に捨て (`Gate`)、信頼度の低い関節ほど強く平滑化 | |
 | `calib.rs` | カメラの位置・傾き・遅延の自動推定 | |
 | `legs.rs` | HMDがある時の3D化 | |

@@ -36,7 +36,7 @@ Pythonの `onnx`、`onnxruntime`、`numpy` が必要。Jetsonに入れたくな�
 
 速度の実測値は [hardware-notes.md](hardware-notes.md#処理速度)。
 
-エンジンの既定の場所は `src/pose.rs` の `Network` にある (`/mnt/nas` 以下)。DLA用は、同じ場所に頭部の重み `.head` も必要。
+エンジンの既定の場所は `src/pose.rs` の `Network` にある (`/mnt/nas` 以下)。DLA用は、同じ場所に頭部の重み `.head` も必要。人の検出のエンジンは別で、`--det` で指定する (既定は `/mnt/nas/bench/engines/rtmdet_raw_fp16.engine`)。
 
 ## 起動オプション
 
@@ -49,7 +49,7 @@ Pythonの `onnx`、`onnxruntime`、`numpy` が必要。Jetsonに入れたくな�
 | `--lan` | USB以外からの接続を許可 (カメラ映像が公開される) |
 | `--jpeg circuit\|cpu` | カメラのJPEGの展開。既定は専用回路で、失敗したらCPUが代わる ([hardware-notes.md](hardware-notes.md#usbカメラのmjpegの展開)) |
 | `--rate` | SteamVRへ送る毎秒の回数 (既定180) |
-| `--record [メモ]` | 関節の座標とHMDの位置だけを、`recordings/日時_メモ/` に記録 ([development.md](development.md#記録の再生)) |
+| `--record [メモ]` | 再生に必要な座標と設定を、`recordings/日時_メモ/` に記録。映像は入らない ([development.md](development.md#記録の再生)) |
 | `--frames N` | Nコマで止めて処理時間の内訳を出す |
 | `--alone` | 見張り役なしで動かす |
 

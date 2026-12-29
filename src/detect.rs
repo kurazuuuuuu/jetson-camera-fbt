@@ -76,7 +76,10 @@ impl Detector {
                 let (cx, cy) = ((i % g * s) as f32, (i / g * s) as f32);
                 let d = |k: usize| reg[k * g * g + i];
                 let b = [cx - d(0), cy - d(1), cx + d(2), cy + d(3)].map(|v| v * step);
-                let rank = p * ((b[2] - b[0]) * (b[3] - b[1])).max(0.0).sqrt();
+                if b[2] <= b[0] || b[3] <= b[1] {
+                    continue;
+                }
+                let rank = p * ((b[2] - b[0]) * (b[3] - b[1])).sqrt();
                 if best.map_or(true, |(q, _)| rank > q) {
                     best = Some((rank, b));
                 }

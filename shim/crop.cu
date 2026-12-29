@@ -1,4 +1,4 @@
-// Crop + resize + normalise on the GPU, with the same arithmetic as image.rs and libjpeg.
+// Crop + resize + normalise on the GPU, with the same result as image.rs and libjpeg.
 #include <cuda_fp16.h>
 
 #include "crop.h"

@@ -32,12 +32,12 @@ TensorRTとJPEG専用回路はfeature `jetson` (既定で有効) に分けてあ
 
 ### 記録の再生
 
-`--record` は関節の座標とHMDの位置だけを、1回の起動につき1つのフォルダに記録する (映像は残さない)。カメラもGPUも使わずに再生でき、3D化の変更を同じ動きで比べられる:
+`--record` は、関節、HMD、コントローラー、トラッカーの位置と、起動時の設定 (身長、体の比率、レンズを含む) を、1回の起動につき1つのフォルダに記録する。体の値が入るので公開しない。映像は入らない。`--pictures` も付けた時だけ、人が写った画像を `/dev/shm/fbt` に残すので、使い終わったら消す。カメラもGPUも使わずに再生でき、3D化の変更を同じ動きで比べられる:
 
-    fbt replay recordings/日時_メモ --out 出力先    # trackers.csv と joints.csv を書く
-    fbt replay recordings/日時_メモ --check         # 記録した時と完全に同じ結果か確かめる
+    ./run.sh replay recordings/日時_メモ --out 出力先    # trackers.csv と joints.csv を書く
+    ./run.sh replay recordings/日時_メモ --check         # 記録した時と完全に同じ結果か確かめる
 
-身長、体の比率、レンズ、設定は記録に入っている。`--body` で体の比率だけを変えられる。
+`--body` で体の比率だけを変えられる。
 
 ### ドライバとの通信
 

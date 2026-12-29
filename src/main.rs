@@ -36,7 +36,6 @@ mod web;
 use anyhow::{Context, Result};
 use capture::is_live;
 use clap::{Parser, ValueEnum};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -138,7 +137,6 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
     loop {
         let r = capture::Capture::open(&a.input, a.width, a.height, a.fps, a.demo).and_then(
             |mut cap| {
-                cap.keep_jpeg = a.pictures;
                 cap.circuit = (a.jpeg == Jpeg::Circuit).then(capture::Circuit::new);
                 loop {
                     if !feed.wait() {
@@ -162,7 +160,7 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
                     .err()
                     .map_or("camera stream ended".into(), |e| format!("{e:#}"));
                 eprintln!("camera unavailable, retrying: {msg}");
-                web.publish(None, "{\"error\":\"camera\"}".into());
+                web.publish(None, no_camera());
                 for _ in 0..30 {
                     if supervise::stopping() {
                         return Ok(());
@@ -176,48 +174,11 @@ fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
     }
 }
 
-fn state_json(
-    frame: (usize, usize),
-    fps: f32,
-    ms: f32,
-    age: f32,
-    link: &steamvr::Link,
-    tracking: &tracking::Tracking,
-    k: &[pose::Keypoint],
-    joints: &[Option<solve::V3>],
-) -> String {
-    let mut o = String::with_capacity(6000);
-    let calib = &tracking.calib;
-    let al = calib.current;
-    let _ = write!(
-        o,
-        "{{\"w\":{},\"h\":{},\"fps\":{fps:.1},\"ms\":{ms:.1},\"driver\":{},\"driver_version\":\"{}\",\"hmd\":{},\"aligned\":{},\"progress\":{:.2},\"residual_mm\":{:.0},\"lag_ms\":{},\"hmd_gap_ms\":{},\"eyes\":{},\"k\":[",
-        frame.0, frame.1, link.connected(), link.driver_version(), tracking.hmd_tracked(Instant::now()), al.is_some() && !calib.collecting(), calib.progress(),
-        al.map_or(0.0, |a| a.sigma * 1e3), al.map_or(0, |a| a.lag.as_millis()),
-        link.hmd_gap().as_millis(), tracking::eyes_seen(k, frame),
-    );
-    for (i, p) in k.iter().enumerate() {
-        let _ = write!(
-            o,
-            "{}[{:.1},{:.1},{:.2}]",
-            if i > 0 { "," } else { "" },
-            p.u,
-            p.v,
-            p.score
-        );
+fn no_camera() -> web::State {
+    web::State {
+        error: Some("camera"),
+        ..Default::default()
     }
-    o.push_str("],\"p\":[");
-    for (i, p) in joints.iter().enumerate() {
-        o.push_str(if i > 0 { "," } else { "" });
-        match p {
-            Some(p) => {
-                let _ = write!(o, "[{:.3},{:.3},{:.3}]", p[0], p[1], p[2]);
-            }
-            None => o.push_str("null"),
-        }
-    }
-    let _ = write!(o, "],\"age_ms\":{age:.1}}}");
-    o
 }
 
 fn report(name: &str, v: &mut [f32]) {
@@ -592,16 +553,27 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         let period = last.elapsed().as_secs_f32().max(1e-3);
         last = Instant::now();
         fps += 0.05 * (1.0 / period - fps);
-        let state = state_json(
-            (frame.w, frame.h),
+        let calib = &tracking.calib;
+        let place = calib.current;
+        let state = web::State {
+            error: None,
+            w: frame.w,
+            h: frame.h,
             fps,
-            t_pose.last().copied().unwrap_or(0.0),
-            age,
-            &link,
-            &tracking,
-            &k,
-            &joints,
-        );
+            ms: t_pose.last().copied().unwrap_or(0.0),
+            age_ms: age,
+            driver: link.connected(),
+            driver_version: link.driver_version(),
+            hmd: tracking.hmd_tracked(Instant::now()),
+            aligned: place.is_some() && !calib.collecting(),
+            progress: calib.progress(),
+            residual_mm: place.map_or(0.0, |c| c.sigma * 1e3),
+            lag_ms: place.map_or(0.0, |c| c.lag.as_secs_f32() * 1e3),
+            hmd_gap_ms: link.hmd_gap().as_secs_f32() * 1e3,
+            eyes: tracking::eyes_seen(&k, (frame.w, frame.h)),
+            points: k.iter().map(|p| [p.u, p.v, p.score]).collect(),
+            joints,
+        };
         shared.publish(Some(frame), state);
     }
     let secs = start.elapsed().as_secs_f32();

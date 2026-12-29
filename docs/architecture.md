@@ -45,7 +45,7 @@
 | `smooth.rs` | フレーム間の補間 | |
 | `steamvr.rs` | ドライバとの通信 | |
 | `osc.rs` | VRChat OSCトラッカー | |
-| `web.rs`, `web/` | プレビュー、設定、ドライバ配布 | |
+| `web.rs`, `web/` | プレビュー、設定、ドライバ配布 (axum)。1コマ = WebSocketの1通 (MessagePackで状態とJPEG、約30通/秒)。カメラのJPEGは作り直さずに送る。開けるのはIPアドレス、ドットのない名前、`.local` の名前だけ | |
 
 `tools/engine/` は `body` と `dla` 用のエンジンを作るスクリプト ([setup.md](setup.md#姿勢推定のエンジン))。
 

@@ -1,22 +1,43 @@
-//! Browser preview, settings and driver download. Plain HTTP/1.1, one thread per connection.
+//! Browser preview, settings and driver download. One thread serves all pages.
 use crate::capture::Frame;
 use crate::record::Disk;
 use crate::solve::Lens;
 use crate::steamvr::peer_allowed;
 use anyhow::{Context, Result};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, Request, State as Of};
+use axum::http::{header, uri::Authority, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{from_fn, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::spawn_blocking;
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 const PAGE: &str = include_str!("../web/index.html");
 const BOARD: &str = include_str!("../web/board.html");
+const MSGPACK: &str = include_str!("../web/msgpack.min.js");
+const JS: &str = "text/javascript; charset=utf-8";
 const MAX_CONNECTIONS: usize = 16;
-const PREVIEW_WIDTH: usize = 640;
+/// Time between two pictures for a page.
+const PERIOD: Duration = Duration::from_millis(33);
+/// Bytes that may wait in the kernel for one page. More would be old pictures on a slow line.
+const SEND_BUFFER: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Settings {
     pub user_height: f32,
     pub hfov: f32,
@@ -54,16 +75,20 @@ impl Settings {
         ]
     }
 
-    /// Apply `key=value` pairs, ignoring unknown keys and out-of-range values.
+    /// Ignores unknown names and values out of range.
+    fn set(&mut self, name: &str, value: f32) {
+        for (k, slot, lo, hi) in self.fields() {
+            if k == name && (lo..=hi).contains(&value) {
+                *slot = value;
+            }
+        }
+    }
+
+    /// Applies `key=value` pairs.
     pub fn apply(&mut self, text: &str) {
         for (k, v) in text.split(['&', '\n']).filter_map(|p| p.split_once('=')) {
-            let Ok(v) = v.trim().parse::<f32>() else {
-                continue;
-            };
-            for (name, slot, lo, hi) in self.fields() {
-                if name == k.trim() && (lo..=hi).contains(&v) {
-                    *slot = v;
-                }
+            if let Ok(v) = v.trim().parse() {
+                self.set(k.trim(), v);
             }
         }
     }
@@ -73,29 +98,56 @@ impl Settings {
             .map(|(k, v, ..)| format!("{k}={v}"))
             .join("\n")
     }
-
-    pub fn to_json(mut self) -> String {
-        format!(
-            "{{{}}}",
-            self.fields()
-                .map(|(k, v, ..)| format!("\"{k}\":{v}"))
-                .join(",")
-        )
-    }
 }
 
-#[derive(Default)]
-struct Latest {
-    seq: u64,
-    frame: Option<Arc<Frame>>,
-    state: Arc<String>,
+/// What the page shows besides the picture.
+#[derive(Default, Serialize)]
+pub struct State {
+    pub error: Option<&'static str>,
+    pub w: usize,
+    pub h: usize,
+    pub fps: f32,
+    pub ms: f32,
+    pub age_ms: f32,
+    pub driver: bool,
+    pub driver_version: String,
+    pub hmd: bool,
+    pub aligned: bool,
+    pub progress: f32,
+    pub residual_mm: f32,
+    pub lag_ms: f32,
+    pub hmd_gap_ms: f32,
+    pub eyes: bool,
+    /// u, v and score of each keypoint in the picture.
+    pub points: Vec<[f32; 3]>,
+    /// The same joints in the room, m.
+    pub joints: Vec<Option<[f32; 3]>>,
 }
+
+/// One WebSocket message. Picture and state travel together, so that the skeleton never leads.
+#[derive(Serialize)]
+struct Packet<'a> {
+    state: &'a State,
+    #[serde(with = "serde_bytes")]
+    jpeg: Option<&'a [u8]>,
+}
+
+enum Picture {
+    /// As the camera sent it.
+    Jpeg(Vec<u8>),
+    /// Only this case keeps the frame, so that its buffers are free again soon.
+    Pixels(Frame),
+}
+
+struct Update {
+    state: State,
+    picture: Option<Picture>,
+}
+
+type Latest = Option<Arc<Update>>;
 
 pub struct Shared {
-    latest: Mutex<Latest>,
-    changed: Condvar,
-    video_viewers: AtomicUsize,
-    connections: AtomicUsize,
+    latest: watch::Sender<Latest>,
     pub realign: AtomicBool,
     pub settings: Mutex<Settings>,
     settings_path: PathBuf,
@@ -105,8 +157,8 @@ pub struct Shared {
     lens_path: PathBuf,
     calibrator: PathBuf,
     calibrating: AtomicBool,
-    /// Last status line of the calibrator, JSON.
-    calibration: Mutex<String>,
+    /// Last status of the calibrator.
+    calibration: Mutex<Value>,
     disk: Disk,
 }
 
@@ -121,10 +173,7 @@ impl Shared {
     ) -> Self {
         let lens_path = settings_path.with_file_name("lens.conf");
         Self {
-            latest: Mutex::default(),
-            changed: Condvar::new(),
-            video_viewers: AtomicUsize::new(0),
-            connections: AtomicUsize::new(0),
+            latest: watch::Sender::new(None),
             realign: AtomicBool::new(false),
             settings: Mutex::new(settings),
             settings_path,
@@ -134,31 +183,23 @@ impl Shared {
             lens_path,
             calibrator,
             calibrating: AtomicBool::new(false),
-            calibration: Mutex::new("{}".into()),
+            calibration: Mutex::new(json!({})),
             disk,
         }
     }
 
-    /// Publish a processed frame. The image is kept only while someone is watching.
-    pub fn publish(&self, frame: Option<Frame>, state: String) {
-        let frame = frame
-            .filter(|_| self.video_viewers.load(Relaxed) > 0)
-            .map(Arc::new);
-        let mut l = self.latest.lock().unwrap();
-        l.seq += 1;
-        l.frame = frame;
-        l.state = Arc::new(state);
-        drop(l);
-        self.changed.notify_all();
-    }
-
-    fn wait(&self, seen: u64) -> (u64, Option<Arc<Frame>>, Arc<String>) {
-        let l = self.latest.lock().unwrap();
-        let (l, _) = self
-            .changed
-            .wait_timeout_while(l, Duration::from_secs(2), |l| l.seq == seen)
-            .unwrap();
-        (l.seq, l.frame.clone(), l.state.clone())
+    /// Publish a processed frame, without ever waiting for a page. The picture is kept only while
+    /// someone is watching.
+    pub fn publish(&self, frame: Option<Frame>, state: State) {
+        let picture = frame
+            .filter(|_| self.latest.receiver_count() > 0)
+            .map(|mut f| {
+                f.jpeg
+                    .take()
+                    .map_or_else(|| Picture::Pixels(f), Picture::Jpeg)
+            });
+        self.latest
+            .send_replace(Some(Arc::new(Update { state, picture })));
     }
 }
 
@@ -200,7 +241,7 @@ fn calibrate(sh: Arc<Shared>, port: u16) {
         return;
     }
     std::thread::spawn(move || {
-        *sh.calibration.lock().unwrap() = r#"{"state":"collecting","msg":"準備しています"}"#.into();
+        *sh.calibration.lock().unwrap() = json!({"state": "collecting", "msg": "準備しています"});
         let run = || -> std::io::Result<bool> {
             let mut child = std::process::Command::new("python3")
                 .arg(&sh.calibrator)
@@ -210,7 +251,9 @@ fn calibrate(sh: Arc<Shared>, port: u16) {
                 .spawn()?;
             let out = child.stdout.take().expect("stdout is piped");
             for l in BufReader::new(out).lines() {
-                *sh.calibration.lock().unwrap() = l?;
+                if let Ok(status) = serde_json::from_str(&l?) {
+                    *sh.calibration.lock().unwrap() = status;
+                }
             }
             Ok(child.wait()?.success())
         };
@@ -218,7 +261,7 @@ fn calibrate(sh: Arc<Shared>, port: u16) {
         if !matches!(r, Ok(true)) {
             eprintln!("calibrator: {r:?}");
             *sh.calibration.lock().unwrap() =
-                r#"{"state":"failed","msg":"校正プログラムが動きませんでした"}"#.into();
+                json!({"state": "failed", "msg": "校正プログラムが動きませんでした"});
         }
         *sh.lens.lock().unwrap() = load_lens(&sh.lens_path);
         // Geometry changed, so the SteamVR alignment has to be redone.
@@ -228,24 +271,119 @@ fn calibrate(sh: Arc<Shared>, port: u16) {
 }
 
 pub fn spawn(addr: &str, shared: Arc<Shared>) -> Result<()> {
-    let listener = TcpListener::bind(addr).with_context(|| format!("web server on {addr}"))?;
+    let start = || -> std::io::Result<_> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        // Accepted connections inherit it.
+        socket2::SockRef::from(&listener).set_send_buffer_size(SEND_BUFFER)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok((listener, rt))
+    };
+    let (listener, rt) = start().with_context(|| format!("web server on {addr}"))?;
     std::thread::spawn(move || {
-        for s in listener.incoming().flatten() {
-            let ok = s
-                .peer_addr()
-                .is_ok_and(|a| peer_allowed(a.ip(), shared.lan));
-            if !ok || shared.connections.load(Relaxed) >= MAX_CONNECTIONS {
-                continue;
-            }
-            shared.connections.fetch_add(1, Relaxed);
-            let sh = shared.clone();
-            std::thread::spawn(move || {
-                let _ = handle(s, &sh);
-                sh.connections.fetch_sub(1, Relaxed);
-            });
+        if let Err(e) = rt.block_on(serve(listener, shared)) {
+            eprintln!("web server: {e}");
         }
     });
     Ok(())
+}
+
+/// The connection a request came through. Counts as open until the last clone is gone.
+#[derive(Clone)]
+struct Connection {
+    local: SocketAddr,
+    _slot: Arc<OwnedSemaphorePermit>,
+}
+
+async fn serve(listener: std::net::TcpListener, shared: Arc<Shared>) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let pages = Router::new()
+        .route("/", get(Html(PAGE)))
+        .route("/board", get(Html(BOARD)))
+        .route("/msgpack.js", get(([(header::CONTENT_TYPE, JS)], MSGPACK)))
+        .route("/frames", get(frames))
+        .route("/snapshot.jpg", get(snapshot))
+        .route("/settings", get(settings).post(change_settings))
+        .route("/calibration", get(calibration))
+        .route("/calibrate", post(start_calibration))
+        .route("/realign", post(realign))
+        .route("/driver-version", get(driver_version))
+        .route("/fbt-driver.zip", get(driver))
+        .layer(from_fn(guard))
+        .with_state(shared.clone());
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            // Out of file descriptors, for example.
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if !peer_allowed(peer.ip(), shared.lan) {
+            continue;
+        }
+        let (Ok(slot), Ok(local), Ok(())) = (
+            slots.clone().try_acquire_owned(),
+            stream.local_addr(),
+            stream.set_nodelay(true),
+        ) else {
+            continue;
+        };
+        let connection = Connection {
+            local,
+            _slot: Arc::new(slot),
+        };
+        let service = TowerToHyperService::new(pages.clone().layer(Extension(connection)));
+        tokio::spawn(async move {
+            let serving = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(5))
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            // Ends at once for a WebSocket, which then has its own limits.
+            let _ = timeout(Duration::from_secs(15), serving).await;
+        });
+    }
+}
+
+/// Checks every request.
+async fn guard(request: Request, next: Next) -> Response {
+    let h = request.headers();
+    // Browsers cannot send X-Fbt cross-site without a CORS preflight, which we refuse.
+    let from_page = request.method() != Method::POST || h.contains_key("x-fbt");
+    if !text(h, header::HOST).is_some_and(own_name) {
+        let msg = "この名前では開けません。JetsonのIPアドレスで開いてください。";
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if !from_page {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut r = next.run(request).await;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn text(h: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    h.get(name)?.to_str().ok()
+}
+
+/// Whether nobody on the internet can own this host name. A page elsewhere could otherwise have
+/// its own name point here and pass for ours (DNS rebinding).
+fn own_name(host: &str) -> bool {
+    host.parse::<Authority>().is_ok_and(|a| {
+        let name = a.host().trim_matches(['[', ']']);
+        name.parse::<IpAddr>().is_ok() || !name.contains('.') || name.ends_with(".local")
+    })
+}
+
+/// WebSockets are not bound to one site by the browser, so the page that asks is checked here.
+fn own_page(h: &HeaderMap) -> bool {
+    text(h, header::ORIGIN)
+        .and_then(|o| o.strip_prefix("http://"))
+        .is_some_and(|o| Some(o) == text(h, header::HOST))
 }
 
 /// Addresses at which the PC can reach us: the USB cable, the one this download came through,
@@ -323,182 +461,153 @@ fn set_driver_hosts(mut zip: Vec<u8>, version: &str, hosts: &str) -> Vec<u8> {
     zip
 }
 
-fn respond(
-    s: &mut TcpStream,
-    status: &str,
-    ctype: &str,
-    extra: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    write!(
-        s,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n\r\n",
-        body.len()
-    )?;
-    s.write_all(body)
-}
-
-fn handle(mut s: TcpStream, sh: &Arc<Shared>) -> std::io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
-    s.set_nodelay(true)?;
-    let mut r = BufReader::new(s.try_clone()?.take(16 * 1024));
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let mut it = line.split_whitespace();
-    let (method, path) = (
-        it.next().unwrap_or("").to_string(),
-        it.next().unwrap_or("").to_string(),
-    );
-    let (mut len, mut from_page) = (0usize, false);
-    loop {
-        let mut h = String::new();
-        if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
-            match k.to_ascii_lowercase().as_str() {
-                "content-length" => len = v.trim().parse().unwrap_or(0),
-                // Browsers cannot send this cross-site without a CORS preflight, which we refuse.
-                "x-fbt" => from_page = true,
-                _ => {}
+async fn snapshot(Of(sh): Of<Arc<Shared>>) -> Response {
+    let mut rx = sh.latest.subscribe();
+    let next = async {
+        // Pictures are kept from now on; the first update may still be without one.
+        while rx.changed().await.is_ok() {
+            let u = rx.borrow_and_update().clone();
+            if let Some(p) = jpeg(&u, usize::MAX, 95).await {
+                return Some(p.into_owned());
             }
         }
-    }
-    const TEXT: &str = "text/plain; charset=utf-8";
-    match (method.as_str(), path.as_str()) {
-        ("GET", "/") => respond(
-            &mut s,
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            PAGE.as_bytes(),
-        ),
-        ("GET", "/board") => respond(
-            &mut s,
-            "200 OK",
-            "text/html; charset=utf-8",
-            "",
-            BOARD.as_bytes(),
-        ),
-        ("GET", "/snapshot.jpg") => {
-            sh.video_viewers.fetch_add(1, Relaxed);
-            let mut seen = sh.latest.lock().unwrap().seq;
-            let mut found = None;
-            for _ in 0..5 {
-                let (seq, frame, _) = sh.wait(seen);
-                seen = seq;
-                found = frame;
-                if found.is_some() {
-                    break;
-                }
-            }
-            sh.video_viewers.fetch_sub(1, Relaxed);
-            match found {
-                Some(f) => {
-                    let jpg = encode(&f, f.w, 95)?;
-                    respond(&mut s, "200 OK", "image/jpeg", "", &jpg)
-                }
-                None => respond(&mut s, "503 Service Unavailable", TEXT, "", b"no frame"),
-            }
-        }
-        ("GET", "/calibration") => {
-            let st = sh.calibration.lock().unwrap().clone();
-            let lens = sh.lens.lock().unwrap().is_some();
-            respond(
-                &mut s,
-                "200 OK",
-                "application/json",
-                "",
-                format!("{{\"lens\":{lens},\"status\":{st}}}").as_bytes(),
-            )
-        }
-        ("GET", "/frames") => {
-            sh.video_viewers.fetch_add(1, Relaxed);
-            let r = frames(s, sh);
-            sh.video_viewers.fetch_sub(1, Relaxed);
-            r
-        }
-        ("GET", "/fbt-driver.zip") => match std::fs::read(&sh.driver_zip) {
-            Ok(b) => {
-                let hosts = driver_hosts(s.local_addr()?.ip(), sh.lan);
-                let version = sh.driver_version();
-                let b = set_driver_hosts(b, &version, &hosts);
-                respond(
-                    &mut s,
-                    "200 OK",
-                    "application/zip",
-                    &format!("Content-Disposition: attachment; filename=\"fbt-driver-{version}.zip\"\r\n"),
-                    &b,
-                )
-            }
-            Err(_) => respond(
-                &mut s,
-                "404 Not Found",
-                TEXT,
-                "",
-                b"driver not built: run driver/build.sh",
-            ),
-        },
-        ("GET", "/settings") => {
-            let j = sh.settings.lock().unwrap().to_json();
-            respond(&mut s, "200 OK", "application/json", "", j.as_bytes())
-        }
-        ("GET", "/driver-version") => {
-            respond(&mut s, "200 OK", TEXT, "", sh.driver_version().as_bytes())
-        }
-        ("POST", _) if !from_page => respond(&mut s, "403 Forbidden", TEXT, "", b""),
-        ("POST", "/calibrate") => {
-            calibrate(sh.clone(), s.local_addr()?.port());
-            respond(&mut s, "204 No Content", TEXT, "", b"")
-        }
-        ("POST", "/realign") => {
-            sh.realign.store(true, Relaxed);
-            respond(&mut s, "204 No Content", TEXT, "", b"")
-        }
-        ("POST", "/settings") => {
-            let mut body = vec![0; len.min(1024)];
-            r.read_exact(&mut body)?;
-            let now = {
-                let mut c = sh.settings.lock().unwrap();
-                c.apply(&String::from_utf8_lossy(&body));
-                *c
-            };
-            sh.save(now);
-            respond(
-                &mut s,
-                "200 OK",
-                "application/json",
-                "",
-                now.to_json().as_bytes(),
-            )
-        }
-        _ => respond(&mut s, "404 Not Found", TEXT, "", b"not found"),
+        None
+    };
+    match timeout(Duration::from_secs(4), next).await {
+        Ok(Some(p)) => ([(header::CONTENT_TYPE, "image/jpeg")], p).into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "no frame").into_response(),
     }
 }
 
-/// Endless sequence of [u32 json length][json][u32 jpeg length][jpeg], little endian.
-/// Image and overlay travel together so that the skeleton never leads the picture.
-fn frames(mut s: TcpStream, sh: &Shared) -> std::io::Result<()> {
-    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
-    let mut seen = 0;
+async fn settings(Of(sh): Of<Arc<Shared>>) -> Json<Settings> {
+    Json(*sh.settings.lock().unwrap())
+}
+
+async fn change_settings(
+    Of(sh): Of<Arc<Shared>>,
+    Json(new): Json<HashMap<String, f32>>,
+) -> Json<Settings> {
+    let now = {
+        let mut c = sh.settings.lock().unwrap();
+        for (k, v) in new {
+            c.set(&k, v);
+        }
+        *c
+    };
+    sh.save(now);
+    Json(now)
+}
+
+async fn calibration(Of(sh): Of<Arc<Shared>>) -> Json<Value> {
+    let lens = sh.lens.lock().unwrap().is_some();
+    Json(json!({"lens": lens, "status": *sh.calibration.lock().unwrap()}))
+}
+
+async fn start_calibration(
+    Of(sh): Of<Arc<Shared>>,
+    Extension(c): Extension<Connection>,
+) -> StatusCode {
+    calibrate(sh, c.local.port());
+    StatusCode::NO_CONTENT
+}
+
+async fn realign(Of(sh): Of<Arc<Shared>>) -> StatusCode {
+    sh.realign.store(true, Relaxed);
+    StatusCode::NO_CONTENT
+}
+
+// The files may be on a network drive, which must not stop the other pages.
+
+async fn driver_version(Of(sh): Of<Arc<Shared>>) -> String {
+    spawn_blocking(move || sh.driver_version())
+        .await
+        .unwrap_or_default()
+}
+
+async fn driver(Of(sh): Of<Arc<Shared>>, Extension(c): Extension<Connection>) -> Response {
+    let make = move || {
+        let zip = std::fs::read(&sh.driver_zip).ok()?;
+        let version = sh.driver_version();
+        let zip = set_driver_hosts(zip, &version, &driver_hosts(c.local.ip(), sh.lan));
+        Some((version, zip))
+    };
+    let Ok(Some((version, zip))) = spawn_blocking(make).await else {
+        let msg = "driver not built: run driver/build.sh";
+        return (StatusCode::NOT_FOUND, msg).into_response();
+    };
+    let name = format!("attachment; filename=\"fbt-driver-{version}.zip\"");
+    let headers = [
+        (header::CONTENT_TYPE, "application/zip".to_string()),
+        (header::CONTENT_DISPOSITION, name),
+    ];
+    (headers, zip).into_response()
+}
+
+async fn frames(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    Of(sh): Of<Arc<Shared>>,
+    Extension(c): Extension<Connection>,
+) -> Response {
+    if !own_page(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ws.max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |socket| async move {
+            watch(socket, sh.latest.subscribe()).await;
+            drop(c);
+        })
+}
+
+/// Sends the newest update again and again until the page is gone.
+async fn watch(mut socket: WebSocket, mut latest: watch::Receiver<Latest>) {
+    // The page wants to know at once how things are.
+    latest.mark_changed();
+    let mut due = Instant::now();
     loop {
-        let (seq, frame, state) = sh.wait(seen);
-        // While idle, empty records keep the connection checked.
-        let (json, jpg) = if seq == seen {
-            (String::new(), vec![])
-        } else {
-            let jpg = frame.map(|f| encode(&f, PREVIEW_WIDTH, 70)).transpose()?;
-            (state.to_string(), jpg.unwrap_or_default())
+        let next = async {
+            sleep_until(due).await;
+            timeout(Duration::from_secs(2), latest.changed()).await
         };
-        seen = seq;
-        let mut m = Vec::with_capacity(8 + json.len() + jpg.len());
-        for part in [json.as_bytes(), &jpg] {
-            m.extend_from_slice(&(part.len() as u32).to_le_bytes());
-            m.extend_from_slice(part);
+        let changed = tokio::select! {
+            got = socket.recv() => match got {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                // Our page never sends anything. Reading it all would keep the other pages waiting.
+                _ => return,
+            },
+            r = next => r.is_ok(),
+        };
+        due = Instant::now() + PERIOD;
+        let u = latest.borrow_and_update().clone().filter(|_| changed);
+        let jpeg = jpeg(&u, 640, 70).await;
+        // While nothing is new, nil shows the page that the line is up.
+        let packet = u.as_ref().map(|u| Packet {
+            state: &u.state,
+            jpeg: jpeg.as_deref(),
+        });
+        let Ok(bytes) = rmp_serde::to_vec_named(&packet) else {
+            return;
+        };
+        let sent = socket.send(Message::Binary(bytes.into()));
+        if !matches!(timeout(Duration::from_secs(5), sent).await, Ok(Ok(()))) {
+            return;
         }
-        s.write_all(&m)?;
     }
+}
+
+/// The picture as a JPEG. One that the camera did not compress is made at most about `width` wide.
+async fn jpeg(u: &Latest, width: usize, quality: u8) -> Option<Cow<'_, [u8]>> {
+    let u = u.as_ref()?;
+    if let Picture::Jpeg(j) = u.picture.as_ref()? {
+        return Some(j.into());
+    }
+    let u = u.clone();
+    let make = move || match &u.picture {
+        Some(Picture::Pixels(f)) => encode(f, width, quality).ok(),
+        _ => None,
+    };
+    spawn_blocking(make).await.ok()?.map(Cow::Owned)
 }
 
 fn encode(f: &Frame, width: usize, quality: u8) -> std::io::Result<Vec<u8>> {
@@ -545,5 +654,28 @@ mod tests {
         };
         t.apply(&s.to_text());
         assert_eq!(t.user_height, 1.62);
+    }
+
+    #[test]
+    fn only_own_pages_may_watch() {
+        let ok = |host: &str, origin: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            if let Some(o) = origin {
+                h.insert(header::ORIGIN, o.parse().unwrap());
+            }
+            own_name(host) && own_page(&h)
+        };
+        for host in [
+            "192.168.55.1:8080",
+            "[::1]:8080",
+            "localhost",
+            "jetson.local:8080",
+        ] {
+            assert!(ok(host, Some(&format!("http://{host}"))), "{host}");
+        }
+        assert!(!ok("192.168.55.1:8080", Some("http://evil.example")));
+        assert!(!ok("192.168.55.1:8080", None));
+        assert!(!ok("evil.example:8080", Some("http://evil.example:8080")));
     }
 }

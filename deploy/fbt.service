@@ -10,7 +10,7 @@ After=nvargus-daemon.service
 [Service]
 User=nvidia
 WorkingDirectory=/mnt/nas/fbt
-ExecStart=/mnt/nas/fbt/run.sh --lan --pose dla --slots 3 --record
+ExecStart=/mnt/nas/fbt/run.sh --lan --record
 SyslogIdentifier=fbt
 # The program watches and restarts its own child. This is for when the watching process itself
 # dies. If it gave up, starting it again would not help.

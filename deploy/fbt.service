@@ -1,0 +1,27 @@
+# Runs the tracker as a service on the Jetson. To install or update it:
+#   sudo install -m 644 deploy/fbt.service /etc/systemd/system/ && sudo systemctl daemon-reload
+# Then: sudo systemctl start|stop|restart fbt, systemctl status fbt, journalctl -u fbt -f
+# Only after `sudo systemctl enable fbt` does it start with the machine.
+[Unit]
+Description=Camera full-body tracking for SteamVR
+RequiresMountsFor=/mnt/nas/fbt
+After=nvargus-daemon.service
+
+[Service]
+User=nvidia
+WorkingDirectory=/mnt/nas/fbt
+ExecStart=/mnt/nas/fbt/run.sh --lan --pose dla --slots 3 --record
+SyslogIdentifier=fbt
+# The program watches and restarts its own child. This is for when the watching process itself
+# dies. If it gave up, starting it again would not help.
+Restart=on-abnormal
+RestartSec=10
+OOMPolicy=continue
+# One signal to the watching process, which ends the inference first. Killing a process in the
+# middle of an inference can hang the NVDLA until the next reboot, so systemd never does it.
+KillMode=mixed
+SendSIGKILL=no
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -570,10 +570,19 @@ fn work(jobs: Receiver<Job>, waiting: &AtomicUsize, recording: &AtomicBool) {
     }
 }
 
+/// Writes a new file and puts it in place of the old one, so that a power cut leaves the old or the new one.
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension("new.conf");
+    let mut f = File::create(&new)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(new, path)
+}
+
 fn handle(j: Job, state: &mut State, waiting: &AtomicUsize) -> std::io::Result<()> {
     match (j, &mut *state) {
         (Job::Save(path, text), _) => {
-            if let Err(e) = std::fs::write(&path, text) {
+            if let Err(e) = replace(&path, &text) {
                 eprintln!("saving {}: {e}", path.display());
             }
         }

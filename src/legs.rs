@@ -123,8 +123,12 @@ const BRANCH_SD: f32 = 0.1;
 const PLANTED: f32 = 0.05;
 const LIFT_FORWARD: f32 = 0.3;
 const LIFT_MAX: f32 = 0.9;
-/// How certain that is, m.
+/// How certain that is, m. Seen from low down, along rays that fall by less than SHALLOW, a lifted
+/// foot shows its height but not its depth. The bones know that better, so the uncertainty grows by
+/// LIFTED per m of height.
 const FOOT_SD: f32 = 0.03;
+const SHALLOW: f32 = 0.5;
+const LIFTED: f32 = 3.0;
 /// The usual place is learnt within PLACE seconds from a foot that rests, and hardly at all from
 /// one that moves. Standing feet drift by 0.01 to 0.03 m/s in the picture, raised ones cannot be
 /// held that still: 0.15 and more. REST lies between.
@@ -489,15 +493,18 @@ impl Solver {
         };
         self.hmd = Some(hmd);
         // The rays to shoulders and hips meet the reach of neck and torso twice. Of someone who
-        // faces the camera, the nearer place is in front of and above the right one.
+        // faces the camera, the nearer place is in front of and above the right one; the further
+        // one is behind and above it for hips that are higher than the camera.
         let mut pred = pred;
         if self.heading[2] < -0.3 {
             let mid = |x: &[V3; 12], i: usize| mul(add(x[i], x[i + 1]), 0.5);
             for (i, len) in [(0, shape.head * h), (6, shape.torso * h)] {
                 let from = if i == 0 { hmd } else { mid(&pred, 0) };
-                let far = sphere(from, len, mul(add(ray[i + 5], ray[i + 6]), 0.5))[1];
-                let off = far[2] - mid(&pred, i)[2];
-                if off > ASTRAY {
+                let to = mul(add(ray[i + 5], ray[i + 6]), 0.5);
+                let near = i == 6 && to[1] > 0.0;
+                let [front, behind] = sphere(from, len, to);
+                let off = if near { front } else { behind }[2] - mid(&pred, i)[2];
+                if (if near { -off } else { off }) > ASTRAY {
                     for j in i..i + 2 {
                         pred[j] = add(pred[j], mul(ray[j + 5], off / ray[j + 5][2]));
                         sd[j] = sd[j].max(0.1);
@@ -508,7 +515,11 @@ impl Solver {
         let (mut x, mut pred) = (pred, pred);
         let feet = self.lift([x[6], x[7]], [ray[15], ray[16]], fl + shape.ankle * h, dt);
         for i in 0..2 {
-            (pred[i + 10], sd[i + 10]) = (feet[i], FOOT_SD);
+            let r = ray[i + 15];
+            let shallow = (1.0 + r[1] / norm(r) / SHALLOW).clamp(0.0, 1.0);
+            let high = (feet[i][1] - fl - shape.ankle * h).max(0.0);
+            sd[i + 10] = FOOT_SD.hypot(LIFTED * shallow * high);
+            pred[i + 10] = feet[i];
             x[i + 10] = feet[i];
         }
         // Controllers give the true depth of the hands, and with it that of the elbows.
@@ -689,7 +700,22 @@ impl Solver {
             let rel = self.feet[side].unwrap_or_else(|| {
                 std::array::from_fn(|i| sub(mul(ray[b + i], a[2] / ray[b + i][2]), a))
             });
-            let sd = if first { [0.3; 3] } else { sp.map(grow) };
+            // Seen from low down, a foot also fits its picture when turned around. On the floor, its
+            // rays show the right way.
+            let flat: [V3; 3] = std::array::from_fn(|i| {
+                let r = ray[b + i];
+                sub(mul(r, (fl + FOOT_H[i] * h) / r[1].min(-0.05)), a)
+            });
+            let astray = a[1] / norm(a) > -SHALLOW
+                && a[1] - fl < (shape.ankle + 0.02) * h
+                && flat.iter().all(|p| norm(*p) < 0.3)
+                && dot(sub(rel[0], rel[2]), sub(flat[0], flat[2])) < 0.0;
+            let rel = if astray { flat } else { rel };
+            let sd = if first || astray {
+                [0.3; 3]
+            } else {
+                sp.map(grow)
+            };
             let pred = rel.map(|r| add(a, r));
             let mut y = pred;
             let obs = Obs {
@@ -946,6 +972,41 @@ mod tests {
         assert!(off(look(220.0, 0.0, false), 180.0) < 1.0);
         // Left and right mistaken for each other: no turning around.
         assert!(off(look(200.0, 0.8, true), 180.0) < 25.0);
+    }
+
+    /// From below the hips, a foot that goes up does not push the body away.
+    #[test]
+    fn low_camera() {
+        let mut s = Solver::new(Shape::default());
+        let mut p = person();
+        p.iter_mut().for_each(|p| p[1] += 0.3);
+        let (mut hips, mut foot) = (0f32, 0f32);
+        for n in 0..400 {
+            let up = 0.004 * (n as f32 - 200.0).clamp(0.0, 75.0);
+            let mut q = p;
+            // The thigh turns forward about the hip, and the shin hangs from the knee.
+            let len = Shape::default().thigh * H;
+            let bend = (1.0 - up / len).acos();
+            for i in [13, 15, 17, 18, 19] {
+                q[i] = add(q[i], [0.0, up, -len * bend.sin()]);
+            }
+            let k = q.map(|p| [p[0] / p[2], -p[1] / p[2], 0.9]);
+            let at = Anchor {
+                hmd: cam(q[0]),
+                face: None,
+                hands: [None; 2],
+                up: [0.0, -1.0, 0.0],
+                height: 0.7,
+            };
+            let out = s.step(&k, &at, H, 780.0, 0.01);
+            if n > 100 {
+                let off = |i: usize| norm(sub(out[i].unwrap(), cam(q[i])));
+                hips = hips.max(off(11)).max(off(12));
+                foot = foot.max(off(15));
+            }
+        }
+        eprintln!("low camera: hips {hips}, foot {foot}");
+        assert!(hips < 0.12 && foot < 0.4, "{hips} {foot}");
     }
 
     #[test]

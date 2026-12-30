@@ -50,6 +50,8 @@ const ELBOW: f32 = 0.05;
 const HAND_OFF: f32 = 0.12;
 /// Shoulders or hips this much too near, m, are in the wrong one of two possible places.
 const ASTRAY: f32 = 0.12;
+/// Someone whose HMD is this much lower than when standing, m, leans forward.
+const BOW: f32 = 0.10;
 /// Hips turned relative to the shoulders, m of depth difference.
 const TWIST: f32 = 0.03;
 /// One hip higher than the other, m. From a raised camera, hips that tilt look like hips that turn.
@@ -493,18 +495,20 @@ impl Solver {
         };
         self.hmd = Some(hmd);
         // The rays to shoulders and hips meet the reach of neck and torso twice. Of someone who
-        // faces the camera, the nearer place is in front of and above the right one; the further
-        // one is behind and above it for hips that are higher than the camera.
+        // faces the camera, the nearer place is in front of and above the right one.
         let mut pred = pred;
         if self.heading[2] < -0.3 {
             let mid = |x: &[V3; 12], i: usize| mul(add(x[i], x[i + 1]), 0.5);
             for (i, len) in [(0, shape.head * h), (6, shape.torso * h)] {
                 let from = if i == 0 { hmd } else { mid(&pred, 0) };
                 let to = mul(add(ray[i + 5], ray[i + 6]), 0.5);
-                let near = i == 6 && to[1] > 0.0;
-                let [front, behind] = sphere(from, len, to);
-                let off = if near { front } else { behind }[2] - mid(&pred, i)[2];
-                if (if near { -off } else { off }) > ASTRAY {
+                // Seen from below, an upright torso is at the nearer place, this much before the
+                // further one. Leaning forward lowers the HMD and takes the hips to the further one.
+                let below = if i == 6 { to[1].max(0.0) } else { 0.0 };
+                let straight = (1.0 - duck / BOW).max(0.0);
+                let upright = straight * 2.0 * len * below / (1.0 + below * below);
+                let off = sphere(from, len, to)[1][2] - upright - mid(&pred, i)[2];
+                if off > ASTRAY {
                     for j in i..i + 2 {
                         pred[j] = add(pred[j], mul(ray[j + 5], off / ray[j + 5][2]));
                         sd[j] = sd[j].max(0.1);
@@ -694,14 +698,16 @@ impl Solver {
             let to = mul(along, 1.0 / len);
             self.heading = add(self.heading, mul(sub(to, self.heading), a));
         }
+        // Where the hips face; which of them is on the left is beyond doubt.
+        let facing = [x[6][2] - x[7][2], 0.0, x[7][0] - x[6][0]];
         for (side, (an, b)) in [(15, 17), (16, 20)].into_iter().enumerate() {
             let sp = [self.speed[b], self.speed[b + 1], self.speed[b + 2]];
             let (a, first) = (x[an - 5], self.feet[side].is_none());
             let rel = self.feet[side].unwrap_or_else(|| {
                 std::array::from_fn(|i| sub(mul(ray[b + i], a[2] / ray[b + i][2]), a))
             });
-            // Seen from low down, a foot also fits its picture when turned around. On the floor, its
-            // rays show the right way.
+            // Seen from low down, a foot also fits its picture when turned around. If it points
+            // behind the body, but would not when lying on the floor, it lies on the floor.
             let flat: [V3; 3] = std::array::from_fn(|i| {
                 let r = ray[b + i];
                 sub(mul(r, (fl + FOOT_H[i] * h) / r[1].min(-0.05)), a)
@@ -709,7 +715,8 @@ impl Solver {
             let astray = a[1] / norm(a) > -SHALLOW
                 && a[1] - fl < (shape.ankle + 0.02) * h
                 && flat.iter().all(|p| norm(*p) < 0.3)
-                && dot(sub(rel[0], rel[2]), sub(flat[0], flat[2])) < 0.0;
+                && dot(sub(rel[0], rel[2]), facing) < 0.0
+                && dot(sub(flat[0], flat[2]), facing) > 0.0;
             let rel = if astray { flat } else { rel };
             let sd = if first || astray {
                 [0.3; 3]

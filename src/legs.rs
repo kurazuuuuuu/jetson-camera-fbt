@@ -57,11 +57,19 @@ const LEVEL: f32 = 0.02;
 /// Torso turned relative to the feet: depth difference as a share of the width. One camera cannot
 /// tell a torso turned left from one turned right; the feet on the floor can.
 const TURN: f32 = 0.35;
-/// The feet lie on the floor and show their direction well. Hips and shoulders seen from the front
-/// do not, so they face where the feet point, plus whatever the camera sees beyond DEAD, degrees.
+/// The feet lie on the floor and show their direction well. Without anything better the chest faces
+/// where they point, plus whatever the shoulders' depth shows beyond DEAD, degrees.
 const DEAD: f32 = 12.0;
 /// The same for the HMD, whose turn counts for half of the chest's; people look around.
 const LOOK: f32 = 20.0;
+/// Better is this: shoulders are equally high, give or take SHOULDERS m, so from above or below the
+/// picture shows which is nearer. A raised elbow lifts its shoulder by up to SHRUG m, and shoulders
+/// tilt with a torso that leans.
+const SHOULDERS: f32 = 0.02;
+const SHRUG: f32 = 0.06;
+/// Hips are too narrow for that. They take part in the turn of the chest: this share of it when
+/// standing and when seated.
+const HIPS_FOLLOW: [f32; 2] = [0.65, 0.25];
 /// Time constant for these, s.
 const TURN_TIME: f32 = 0.15;
 /// Time constant for the direction of the feet, s, and how flat a foot has to be, m.
@@ -140,6 +148,25 @@ fn yaw(v: V3) -> f32 {
 fn beyond(a: f32, dead: f32) -> f32 {
     let a = (a + 180.0).rem_euclid(360.0) - 180.0;
     a.signum() * (a.abs() - dead).max(0.0)
+}
+
+/// Where a line from left to right looks, degrees.
+fn front(l: V3, r: V3) -> f32 {
+    yaw([l[2] - r[2], 0.0, r[0] - l[0]])
+}
+/// Where shoulders look that are equally high, give or take `sd` m, seen along `rays` at the depth
+/// `z`. The closer the camera is to their height, the more `guess` counts, degrees.
+fn shoulder_line(rays: [V3; 2], z: f32, sd: f32, width: f32, guess: f32) -> f32 {
+    let [l, r] = rays.map(|r| mul(r, 1.0 / r[2]));
+    let slope = 0.5 * (l[1] + r[1]);
+    let (a, b) = (sd.powi(-2), (TURN * width).powi(-2));
+    // How much further away the right one is.
+    let far = (slope * z * (l[1] - r[1]) * a - width * guess.to_radians().sin() * b)
+        / (slope * slope * a + b);
+    let to = front(mul(l, z - 0.5 * far), mul(r, z + 0.5 * far));
+    // Seen the wrong way round, the line must not turn the chest around.
+    let off = beyond(to - guess, 0.0);
+    guess + off.signum() * off.abs().min(180.0 - off.abs())
 }
 
 /// Points on the ray at distance `l` from `p`; the nearest point if the ray passes further away.
@@ -695,14 +722,26 @@ impl Solver {
             }
             out[b..b + 3].copy_from_slice(&y);
         }
-        let front = |l: V3, r: V3| yaw([l[2] - r[2], 0.0, r[0] - l[0]]);
         let to = yaw(self.heading);
-        let hips = beyond(front(x[6], x[7]) - to, DEAD);
         let mut chest = beyond(front(x[0], x[1]) - to, DEAD);
         if let Some(f) = at.face {
             let look = yaw(self.q.map(|a| dot(a, f)));
             chest = 0.5 * (chest + beyond(look - to, LOOK));
         }
+        let width = shape.shoulders * h;
+        let spine = sub(add(x[0], x[1]), add(x[6], x[7]));
+        let lean = spine[0].hypot(spine[2]) / norm(spine).max(1e-3);
+        // From an arm that hangs to one held out.
+        let arm =
+            |i: usize| ((x[i + 2][1] - x[i][1]) / (shape.upper_arm * h) + 0.7).clamp(0.0, 1.0);
+        let sd = SHOULDERS
+            .hypot(SHRUG * arm(0).max(arm(1)))
+            .hypot(0.5 * width * lean * lean)
+            / trust[5].min(trust[6]);
+        let depth = 0.5 * (x[0][2] + x[1][2]);
+        chest = shoulder_line([ray[5], ray[6]], depth, sd, width, to + chest) - to;
+        chest = beyond(chest, 0.0);
+        let hips = chest * (HIPS_FOLLOW[0] + seated * (HIPS_FOLLOW[1] - HIPS_FOLLOW[0]));
         for (t, new) in self.turn.iter_mut().zip([hips, chest]) {
             *t += (dt / TURN_TIME).min(1.0) * beyond(new - *t, 0.0);
         }
@@ -878,6 +917,25 @@ mod tests {
         let t = [0.004, 0.008, 0.012, 0.024].map(settling);
         eprintln!("{t:?}");
         assert!(t.iter().all(|v| (v / t[2] - 1.0).abs() < 0.25), "{t:?}");
+    }
+
+    #[test]
+    fn shoulders_show_the_turn() {
+        // Shoulders at 2 m, `below` the camera, turned by `turn`; the feet suggest 180 degrees.
+        let look = |turn: f32, below: f32, swap: bool| {
+            let (s, c) = (turn.to_radians().sin(), turn.to_radians().cos());
+            let l = [-0.18 * c, -below, 2.0 + 0.18 * s];
+            let r = [0.18 * c, -below, 2.0 - 0.18 * s];
+            let rays = if swap { [r, l] } else { [l, r] };
+            shoulder_line(rays, 2.0, SHOULDERS, 0.36, 180.0)
+        };
+        let off = |a: f32, b: f32| beyond(a - b, 0.0).abs();
+        assert!(off(look(220.0, 0.8, false), 220.0) < 8.0);
+        assert!(off(look(140.0, 0.8, false), 140.0) < 8.0);
+        // As high as the camera, they show nothing.
+        assert!(off(look(220.0, 0.0, false), 180.0) < 1.0);
+        // Left and right mistaken for each other: no turning around.
+        assert!(off(look(200.0, 0.8, true), 180.0) < 25.0);
     }
 
     #[test]

@@ -244,9 +244,9 @@ mod tests {
             let q = sw.decode(j, 1280, 720).unwrap();
             let q = image::upright((&q, 1280, 720), turn);
             let (across, down) = turn.size(1280, 720);
-            image::crop_to_half((&q, across, down), c, w, h, &n, &mut cpu_half);
+            image::crop_to_half((&q, across, down), Turn::None, c, w, h, &n, &mut cpu_half);
             t_sw.push(t.elapsed().as_secs_f32() * 1e3);
-            image::crop_to_chw((&q, across, down), c, w, h, &n, &mut cpu);
+            image::crop_to_chw((&q, across, down), Turn::None, c, w, h, &n, &mut cpu);
             let d: Vec<_> = gpu
                 .iter()
                 .zip(&cpu)

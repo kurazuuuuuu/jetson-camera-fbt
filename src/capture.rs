@@ -47,15 +47,6 @@ impl Frame {
         Ok(f(&jpeg::Decoder::new()?.decode(j, w, h)?))
     }
 
-    /// The same, made upright.
-    fn with_upright<R>(&self, f: impl FnOnce(image::Picture) -> R) -> Result<R> {
-        let (w, h) = self.sent();
-        self.with_pixels(|p| match self.turn {
-            Turn::None => f((p, w, h)),
-            t => f((&image::upright((p, w, h), t), self.w, self.h)),
-        })
-    }
-
     /// The input of a network with floats; `out` is a buffer of its engine.
     pub fn crop_to_chw(
         &self,
@@ -75,7 +66,8 @@ impl Frame {
                 }
             }
         }
-        let r = self.with_upright(|p| image::crop_to_chw(p, c, w, h, n, out));
+        let (sw, sh) = self.sent();
+        let r = self.with_pixels(|p| image::crop_to_chw((p, sw, sh), self.turn, c, w, h, n, out));
         self.or_blank(r, out, 0.0)
     }
 
@@ -98,7 +90,8 @@ impl Frame {
                 }
             }
         }
-        let r = self.with_upright(|p| image::crop_to_half(p, c, w, h, n, out));
+        let (sw, sh) = self.sent();
+        let r = self.with_pixels(|p| image::crop_to_half((p, sw, sh), self.turn, c, w, h, n, out));
         self.or_blank(r, out, [0; 16])
     }
 

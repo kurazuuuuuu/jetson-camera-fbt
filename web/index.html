@@ -77,7 +77,8 @@ button:disabled { opacity: .5; cursor: default; }
 output { display: block; margin-top: 8px; font-size: 15px; }
 output.bad { color: var(--bad); font-weight: 600; }
 .field { display: flex; align-items: center; gap: 10px; }
-input { width: 110px; min-height: 46px; padding: 6px 12px; border: 1px solid var(--dim); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 18px; text-align: right; }
+input, select { width: 110px; min-height: 46px; padding: 6px 12px; border: 1px solid var(--dim); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 18px; text-align: right; }
+select { width: auto; max-width: 100%; text-align: left; }
 svg { display: block; width: 100%; max-width: 440px; margin-bottom: 10px; }
 svg text { font-size: 12px; fill: currentColor; }
 table { width: 100%; border-collapse: collapse; }
@@ -136,7 +137,7 @@ th small { display: block; color: var(--dim); font-size: 13px; }
           </svg>
           <p>高い所から見下ろすと、足の前後がわかりやすくなります。足もとに余裕を残し、できれば頭も入れてください。</p>
           <p id="now-place"></p>
-          <p>立って足をよく動かすなら、カメラを縦にして高さ 0.6〜0.8 m、足から 1.5〜1.6 m に、ほぼ水平に置く方法もあります。足を上げた高さがよく出ますが、座ったときの精度は下がり、左右の映る幅は狭くなります。</p>
+          <p>立って足をよく動かすなら、カメラを縦にして高さ 0.6〜0.8 m、足から約 1.6 m に、ほぼ水平に置く方法もあります。頭から足先まで映るようにしてください。頭が切れていると、カメラの位置を求められません。足を上げた高さがよく出ますが、座ったときの精度は下がり、左右の映る幅は狭くなります。</p>
           <div class="field"><label for="turn">カメラの向き</label><select id="turn"><option value="0">横</option><option value="90">縦</option><option value="270">縦(上下が逆に映るとき)</option></select></div>
           <output id="o-turn"></output>
         </div>
@@ -187,10 +188,10 @@ th small { display: block; color: var(--dim); font-size: 13px; }
         <summary>レンズ校正<span id="v-lens"></span></summary>
         <div class="in">
           <p>レンズごとに1回だけ。ズームやピントのリングを回したら、やり直してください。</p>
-          <ol><li>スマホかタブレットで <a id="board" href="/board" target="_blank"></a> を開き、全画面にする<div class="note" id="usb" hidden>このアドレスはUSBでつないだPC専用です。スマホで開くには、Jetson側を --lan で起動し、JetsonのLANアドレスを使ってください。</div></li><li>この画面を見える所に置いて、開始を押す</li><li>映像に出る枠に模様を重ねて止める。自動で撮って次へ進む</li></ol>
+          <ol><li>スマホかタブレットで <a id="board" href="/board" target="_blank"></a> を開き、全画面にする<div class="note" id="usb" hidden>このアドレスはUSBでつないだPC専用です。スマホで開くには、Jetson側を --lan で起動し、JetsonのLANアドレスを使ってください。</div></li><li>この画面を見える所に置いて、開始を押す</li><li>映像に出る枠に模様を重ねて止める。自動で撮って次へ進む。カメラは横に置くと合わせやすい</li></ol>
           <button id="go">校正を始める</button><output id="o-lens"></output>
           <form id="f-fov" hidden novalidate style="margin-top:16px">
-            <p class="note">校正しない場合だけ、カメラの水平画角を入れます。</p>
+            <p class="note">校正しない場合だけ、カメラの水平画角を入れます。縦に置いていても、横に置いたときの値です。</p>
             <div class="field"><label for="fov">水平画角</label><input id="fov" inputmode="decimal" autocomplete="off"> ° <button>保存</button></div>
             <output id="o-fov"></output>
           </form>

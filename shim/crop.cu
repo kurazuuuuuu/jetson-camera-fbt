@@ -37,8 +37,15 @@ __global__ static void crop(Planes in, CropJob j, void* out) {
     if (n >= j.w * j.h) return;
     float3 sum = make_float3(0.f, 0.f, 0.f);
     for (int y = -1; y <= 1; ++y)
-        for (int x = -1; x <= 1; ++x)
-            add(in, j.pad, j.x0 + (n % j.w + x / 3.f) * j.step, j.y0 + (n / j.w + y / 3.f) * j.step, sum);
+        for (int x = -1; x <= 1; ++x) {
+            const float u = j.x0 + (n % j.w + x / 3.f) * j.step, v = j.y0 + (n / j.w + y / 3.f) * j.step;
+            if (j.turn == 90)
+                add(in, j.pad, v, in.h - 1 - u, sum);
+            else if (j.turn == 270)
+                add(in, j.pad, in.w - 1 - v, u, sum);
+            else
+                add(in, j.pad, u, v, sum);
+        }
     const float bgr[3] = {sum.x / 9.f, sum.y / 9.f, sum.z / 9.f};
     for (int k = 0; k < 3; ++k) {
         const float v = (bgr[j.order[k]] - j.mean[k]) * (1.f / j.std[k]);

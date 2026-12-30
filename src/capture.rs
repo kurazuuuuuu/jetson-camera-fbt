@@ -1,5 +1,5 @@
 //! GStreamer frame source (file, V4L2 or CSI camera) delivering BGRx frames.
-use crate::image::{self, Crop, Norm};
+use crate::image::{self, Crop, Norm, Turn};
 use crate::{hwjpeg, jpeg};
 use anyhow::{bail, ensure, Context, Result};
 use gstreamer as gst;
@@ -11,8 +11,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Frame {
+    /// Size of the upright picture. Crops and keypoints refer to it.
     pub w: usize,
     pub h: usize,
+    /// What makes the camera's picture upright. `data` and `jpeg` are as the camera sent them.
+    pub turn: Turn,
     pub data: Data,
     /// Presentation time in seconds.
     pub t: f64,
@@ -29,13 +32,28 @@ pub enum Data {
 }
 
 impl Frame {
-    /// Hands the pixels to `f`, decoding them on the CPU if they are not in its memory.
+    /// Width and height as the camera sent it.
+    pub fn sent(&self) -> (usize, usize) {
+        self.turn.size(self.w, self.h)
+    }
+
+    /// Hands the pixels to `f` as the camera sent them, decoding them on the CPU if they are not in its memory.
     pub fn with_pixels<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         if let Data::Pixels(p) = &self.data {
             return Ok(f(p));
         }
         let j = self.jpeg.as_ref().context("the JPEG was not kept")?;
-        Ok(f(&jpeg::Decoder::new()?.decode(j, self.w, self.h)?))
+        let (w, h) = self.sent();
+        Ok(f(&jpeg::Decoder::new()?.decode(j, w, h)?))
+    }
+
+    /// The same, made upright.
+    fn with_upright<R>(&self, f: impl FnOnce(image::Picture) -> R) -> Result<R> {
+        let (w, h) = self.sent();
+        self.with_pixels(|p| match self.turn {
+            Turn::None => f((p, w, h)),
+            t => f((&image::upright((p, w, h), t), self.w, self.h)),
+        })
     }
 
     /// The input of a network with floats; `out` is a buffer of its engine.
@@ -49,7 +67,7 @@ impl Frame {
     ) -> Result<()> {
         if let Data::Circuit(p) = &self.data {
             // SAFETY: a buffer of an engine is pinned.
-            match unsafe { p.crop_to_chw(c, w, h, n, out) } {
+            match unsafe { p.crop_to_chw(c, self.turn, w, h, n, out) } {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     FALLBACKS.fetch_add(1, Relaxed);
@@ -57,7 +75,7 @@ impl Frame {
                 }
             }
         }
-        let r = self.with_pixels(|p| image::crop_to_chw((p, self.w, self.h), c, w, h, n, out));
+        let r = self.with_upright(|p| image::crop_to_chw(p, c, w, h, n, out));
         self.or_blank(r, out, 0.0)
     }
 
@@ -72,7 +90,7 @@ impl Frame {
     ) -> Result<()> {
         if let Data::Circuit(p) = &self.data {
             // SAFETY: as above.
-            match unsafe { p.crop_to_half(c, w, h, n, out) } {
+            match unsafe { p.crop_to_half(c, self.turn, w, h, n, out) } {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     FALLBACKS.fetch_add(1, Relaxed);
@@ -80,7 +98,7 @@ impl Frame {
                 }
             }
         }
-        let r = self.with_pixels(|p| image::crop_to_half((p, self.w, self.h), c, w, h, n, out));
+        let r = self.with_upright(|p| image::crop_to_half(p, c, w, h, n, out));
         self.or_blank(r, out, [0; 16])
     }
 
@@ -251,6 +269,7 @@ pub struct Capture {
     jpeg: jpeg::Decoder,
     /// Tried first if there is one.
     pub circuit: Option<Circuit>,
+    pub turn: Turn,
 }
 
 /// How often the CPU had to cut out a part of a picture that the circuit had decoded.
@@ -314,12 +333,21 @@ impl Capture {
             newest,
             jpeg: jpeg::Decoder::new()?,
             circuit: None,
+            turn: Turn::None,
         })
     }
 
     /// Next frame, or None at end of stream. Live sources skip to the newest one, and wait if
     /// that was returned already.
     pub fn next(&mut self) -> Result<Option<Frame>> {
+        let turn = self.turn;
+        Ok(self.take()?.map(|f| {
+            let (w, h) = turn.size(f.w, f.h);
+            Frame { w, h, turn, ..f }
+        }))
+    }
+
+    fn take(&mut self) -> Result<Option<Frame>> {
         for _ in 0..MAX_BAD {
             let got = match &self.newest {
                 Some(n) => n.take(),
@@ -350,6 +378,7 @@ impl Capture {
                 return Ok(Some(Frame {
                     w,
                     h,
+                    turn: Turn::None,
                     data: Data::Circuit(p),
                     t,
                     at,
@@ -361,6 +390,7 @@ impl Capture {
                     return Ok(Some(Frame {
                         w,
                         h,
+                        turn: Turn::None,
                         data: Data::Pixels(data),
                         t,
                         at,
@@ -388,6 +418,7 @@ impl Capture {
         Ok(Frame {
             w,
             h,
+            turn: Turn::None,
             data: Data::Pixels(data.into()),
             t,
             at,
@@ -478,6 +509,7 @@ mod tests {
         let mut f = Frame {
             w: 1280,
             h: 720,
+            turn: Turn::None,
             data: Data::Circuit(old),
             t: 0.0,
             at: Instant::now(),

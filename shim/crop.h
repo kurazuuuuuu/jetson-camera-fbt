@@ -16,6 +16,7 @@ struct CropJob {
     int order[3];
     float mean[3], std[3], pad;
     int half;
+    int turn;  // degrees clockwise that make the picture upright; x0 and y0 are in the upright one
 };
 
 void fbt_crop_launch(const Planes& in, const CropJob& job, void* out, cudaStream_t stream);

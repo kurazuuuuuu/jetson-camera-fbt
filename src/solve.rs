@@ -1,4 +1,5 @@
 //! Lifts image keypoints + relative depth to metric 3D using known body size.
+use crate::image::Turn;
 use crate::pose::Keypoint;
 
 pub type V3 = [f32; 3];
@@ -76,6 +77,23 @@ impl Lens {
         format!("{} {} {fx} {fy} {cx} {cy} {k}", self.w, self.h)
     }
 
+    /// The same lens for pictures that were made upright. Its distortion is alike in all directions.
+    pub fn turned(self, turn: Turn) -> Self {
+        let ([fx, fy], [cx, cy]) = (self.f, self.c);
+        let c = match turn {
+            Turn::None => return self,
+            Turn::Right => [self.h - 1.0 - cy, cx],
+            Turn::Left => [cy, self.w - 1.0 - cx],
+        };
+        Self {
+            w: self.h,
+            h: self.w,
+            f: [fy, fx],
+            c,
+            ..self
+        }
+    }
+
     /// Whether the calibration applies to this frame size (same aspect ratio).
     pub fn fits(&self, w: usize, h: usize) -> bool {
         (w as f32 * self.h / (h as f32 * self.w) - 1.0).abs() < 0.01
@@ -118,8 +136,9 @@ pub struct Camera {
 }
 
 impl Camera {
+    /// The angle is that of the longer side, also if the camera stands on its side.
     pub fn from_hfov(w: usize, h: usize, hfov_deg: f32) -> Self {
-        let f = w as f32 / 2.0 / (hfov_deg.to_radians() / 2.0).tan();
+        let f = w.max(h) as f32 / 2.0 / (hfov_deg.to_radians() / 2.0).tan();
         Self {
             f,
             cx: w as f32 / 2.0,
@@ -446,6 +465,19 @@ mod tests {
             );
             let half = l.undistort(p[0] / 2.0, p[1] / 2.0, 640);
             assert!((half[0] - got[0]).abs() < 1e-4);
+        }
+        // Pixel (100, 60) after turning the picture.
+        for (turn, u, v) in [(Turn::Right, 659.0, 100.0), (Turn::Left, 60.0, 1179.0)] {
+            let t = l.turned(turn);
+            let ([x, y], got) = (l.undistort(100.0, 60.0, 1280), t.undistort(u, v, 720));
+            let want = if turn == Turn::Right {
+                [-y, x]
+            } else {
+                [y, -x]
+            };
+            assert!(
+                t.fits(720, 1280) && (got[0] - want[0]).abs() + (got[1] - want[1]).abs() < 1e-3
+            );
         }
         assert!(l.fits(640, 360) && !l.fits(640, 480));
         assert!(Lens::parse("1 2 3").is_none());

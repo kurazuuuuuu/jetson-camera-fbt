@@ -366,6 +366,7 @@ mod tests {
             let frame = |data| Frame {
                 w: 1280,
                 h: 720,
+                turn: Default::default(),
                 data,
                 t: 0.0,
                 at: Instant::now(),

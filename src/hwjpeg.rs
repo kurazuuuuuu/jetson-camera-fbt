@@ -1,7 +1,7 @@
 //! The Jetson's JPEG circuit, with the GPU cutting out the parts that the networks need.
 //!
 //! The circuit writes every picture to the same memory, so only the newest one can be used.
-use crate::image::{Crop, Norm};
+use crate::image::{Crop, Norm, Turn};
 use anyhow::{bail, Result};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ struct Job {
     std: [f32; 3],
     pad: f32,
     half: c_int,
+    turn: c_int,
 }
 
 extern "C" {
@@ -92,20 +93,21 @@ impl Decoder {
 }
 
 impl Picture {
-    /// Three planes of floats.
+    /// Three planes of floats. `c` is in the picture made upright by `turn`.
     ///
     /// # Safety
     /// `out` must be memory that the GPU can write to, such as a buffer of an engine.
     pub unsafe fn crop_to_chw(
         &self,
         c: Crop,
+        turn: Turn,
         w: usize,
         h: usize,
         n: &Norm,
         out: &mut [f32],
     ) -> Result<()> {
         assert_eq!(out.len(), 3 * w * h);
-        self.crop(c, w, h, n, false, out.as_mut_ptr().cast())
+        self.crop(c, turn, w, h, n, false, out.as_mut_ptr().cast())
     }
 
     /// The same for engines with half inputs. Only the first three channels are written.
@@ -115,18 +117,20 @@ impl Picture {
     pub unsafe fn crop_to_half(
         &self,
         c: Crop,
+        turn: Turn,
         w: usize,
         h: usize,
         n: &Norm,
         out: &mut [[u16; 16]],
     ) -> Result<()> {
         assert_eq!(out.len(), w * h);
-        self.crop(c, w, h, n, true, out.as_mut_ptr().cast())
+        self.crop(c, turn, w, h, n, true, out.as_mut_ptr().cast())
     }
 
     fn crop(
         &self,
         c: Crop,
+        turn: Turn,
         w: usize,
         h: usize,
         n: &Norm,
@@ -148,6 +152,7 @@ impl Picture {
             std: n.std,
             pad: n.pad,
             half: half.into(),
+            turn: turn as c_int,
         };
         // SAFETY: the callers checked the size of `out`, and the shim waits for the GPU.
         if unsafe { fbt_hw_crop(s.raw, &job, out) } != 0 {
@@ -229,16 +234,19 @@ mod tests {
                 y0: 11.7 * (i % 7) as f32 - 20.0,
                 step: 1.3 + 0.13 * (i % 11) as f32,
             };
+            let turn = [Turn::None, Turn::Right, Turn::Left][i % 3];
             let t = std::time::Instant::now();
             let p = hw.decode(j, 1280, 720).unwrap();
-            unsafe { p.crop_to_half(c, w, h, &n, half) }.unwrap();
+            unsafe { p.crop_to_half(c, turn, w, h, &n, half) }.unwrap();
             t_hw.push(t.elapsed().as_secs_f32() * 1e3);
-            unsafe { p.crop_to_chw(c, w, h, &n, gpu) }.unwrap();
+            unsafe { p.crop_to_chw(c, turn, w, h, &n, gpu) }.unwrap();
             let t = std::time::Instant::now();
             let q = sw.decode(j, 1280, 720).unwrap();
-            image::crop_to_half((&q, 1280, 720), c, w, h, &n, &mut cpu_half);
+            let q = image::upright((&q, 1280, 720), turn);
+            let (across, down) = turn.size(1280, 720);
+            image::crop_to_half((&q, across, down), c, w, h, &n, &mut cpu_half);
             t_sw.push(t.elapsed().as_secs_f32() * 1e3);
-            image::crop_to_chw((&q, 1280, 720), c, w, h, &n, &mut cpu);
+            image::crop_to_chw((&q, across, down), c, w, h, &n, &mut cpu);
             let d: Vec<_> = gpu
                 .iter()
                 .zip(&cpu)
@@ -267,7 +275,7 @@ mod tests {
             y0: 0.0,
             step: 1.0,
         };
-        assert!(unsafe { old.crop_to_chw(c, w, h, &n, gpu) }.is_err());
+        assert!(unsafe { old.crop_to_chw(c, Turn::None, w, h, &n, gpu) }.is_err());
         assert!(hw.decode(&pics[0], 640, 480).is_err());
         assert!(hw.decode(&pics[0], 1280, 720).is_ok());
         // One that failed badly can be replaced.
@@ -280,7 +288,7 @@ mod tests {
             let _ = bad.decode(&j[..100], 1280, 720);
             drop(bad);
             let p = Decoder::new().unwrap().decode(&pics[0], 1280, 720).unwrap();
-            unsafe { p.crop_to_chw(c, w, h, &n, gpu) }.unwrap();
+            unsafe { p.crop_to_chw(c, Turn::None, w, h, &n, gpu) }.unwrap();
         }
     }
 

@@ -3,6 +3,51 @@
 /// Tightly packed BGRx, width and height.
 pub type Picture<'a> = (&'a [u8], usize, usize);
 
+/// How far a picture has to be turned clockwise to be upright, because the camera stands on its side.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Turn {
+    #[default]
+    None = 0,
+    Right = 90,
+    Left = 270,
+}
+
+impl Turn {
+    /// From degrees.
+    pub fn new(v: f32) -> Self {
+        match v as i32 {
+            90 => Self::Right,
+            270 => Self::Left,
+            _ => Self::None,
+        }
+    }
+    /// Width and height after turning, or before.
+    pub fn size(self, w: usize, h: usize) -> (usize, usize) {
+        if self == Self::None {
+            (w, h)
+        } else {
+            (h, w)
+        }
+    }
+}
+
+/// The picture made upright.
+pub fn upright((data, w, h): Picture, turn: Turn) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let (across, down) = turn.size(w, h);
+    for v in 0..down {
+        for u in 0..across {
+            let (x, y) = match turn {
+                Turn::None => (u, v),
+                Turn::Right => (v, h - 1 - u),
+                Turn::Left => (w - 1 - v, u),
+            };
+            out.extend_from_slice(&data[(y * w + x) * 4..][..4]);
+        }
+    }
+    out
+}
+
 /// Source region mapped onto the network input: src = origin + dst * step.
 #[derive(Clone, Copy, Debug)]
 pub struct Crop {
@@ -206,6 +251,16 @@ mod tests {
             halves([1.0, -2.0, 0.0, 65504.0]),
             [0x3c00, 0xc000, 0, 0x7bff]
         );
+    }
+
+    #[test]
+    fn turns_pictures() {
+        // Two rows of three pixels.
+        let data: Vec<u8> = (1..=6).flat_map(|v| [v; 4]).collect();
+        let turned = |t| -> Vec<u8> { upright((&data, 3, 2), t).chunks(4).map(|p| p[0]).collect() };
+        assert_eq!(turned(Turn::new(0.0)), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(turned(Turn::new(90.0)), [4, 1, 5, 2, 6, 3]);
+        assert_eq!(turned(Turn::new(270.0)), [3, 6, 2, 5, 1, 4]);
     }
 
     #[test]

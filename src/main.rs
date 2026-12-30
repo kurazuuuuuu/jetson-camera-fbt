@@ -36,6 +36,7 @@ mod web;
 use anyhow::{Context, Result};
 use capture::is_live;
 use clap::{Parser, ValueEnum};
+use image::Turn;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -132,11 +133,12 @@ struct Args {
 ///
 /// The feeder says when to take a frame, so the tracker always gets the newest one instead of
 /// one that aged while the previous inference ran.
-fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
+fn grab(a: &Args, turn: Turn, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
     let live = is_live(&a.input);
     loop {
         let r = capture::Capture::open(&a.input, a.width, a.height, a.fps, a.demo).and_then(
             |mut cap| {
+                cap.turn = turn;
                 cap.circuit = (a.jpeg == Jpeg::Circuit).then(capture::Circuit::new);
                 loop {
                     if !feed.wait() {
@@ -380,6 +382,8 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         camera: calib::CamPose::parse(&placed),
     };
     let mut tracking = tracking::Tracking::new(setup);
+    // Everything measured in the picture depends on it, so another one takes a new start.
+    let turn = Turn::new(shared.settings.lock().unwrap().turn);
     let osc = a
         .osc
         .as_deref()
@@ -405,7 +409,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         let start = session::Start {
             setup,
             settings: *shared.settings.lock().unwrap(),
-            lens: *shared.lens.lock().unwrap(),
+            lens: shared.lens.lock().unwrap().map(|l| l.turned(turn)),
         };
         recorder = Some(record::Recorder::new(
             disk.clone(),
@@ -429,7 +433,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
     let feed = pipeline::Feeder::new(det, net.clone(), slots, tx, replies, is_live(&a.input));
     let grabber = {
         let (a, shared) = (a.clone(), shared.clone());
-        std::thread::spawn(move || grab(&a, feed, &shared))
+        std::thread::spawn(move || grab(&a, turn, feed, &shared))
     };
     let mut workers = Workers {
         reply: Some(reply),
@@ -496,6 +500,9 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         // Not before the pose is there: the newer the HMD's position, the better.
         let packets = link.poll();
         let s = *shared.settings.lock().unwrap();
+        if Turn::new(s.turn) != turn && supervise::supervised() {
+            anyhow::bail!("the camera was turned");
+        }
         let input = tracking::Input {
             at: arrived,
             camera_t: frame.t,
@@ -505,7 +512,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
             packets: &packets,
             realign: shared.realign.swap(false, Relaxed),
             settings: s,
-            lens: *shared.lens.lock().unwrap(),
+            lens: shared.lens.lock().unwrap().map(|l| l.turned(turn)),
         };
         let t = Instant::now();
         let out = tracking.step(&input);
@@ -559,6 +566,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
             error: None,
             w: frame.w,
             h: frame.h,
+            turn: turn as u16,
             fps,
             ms: t_pose.last().copied().unwrap_or(0.0),
             age_ms: age,

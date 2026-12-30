@@ -136,6 +136,9 @@ th small { display: block; color: var(--dim); font-size: 13px; }
           </svg>
           <p>高い所から見下ろすと、足の前後がわかりやすくなります。足もとに余裕を残し、できれば頭も入れてください。</p>
           <p id="now-place"></p>
+          <p>立って足をよく動かすなら、カメラを縦にして高さ 0.6〜0.8 m、足から 1.5〜1.6 m に、ほぼ水平に置く方法もあります。足を上げた高さがよく出ますが、座ったときの精度は下がり、左右の映る幅は狭くなります。</p>
+          <div class="field"><label for="turn">カメラの向き</label><select id="turn"><option value="0">横</option><option value="90">縦</option><option value="270">縦(上下が逆に映るとき)</option></select></div>
+          <output id="o-turn"></output>
         </div>
       </details>
       <details id="d-again">
@@ -481,7 +484,9 @@ function paint() {
 function paintCamera() {
   const [g, w, h, r] = clear($("over"));
   if (!s?.w) return;
-  const z = Math.min(w / s.w, h / s.h), W = s.w * z, H = s.h * z, x = (w - W) / 2, y = (h - H) / 2;
+  // Lens calibration shows the picture as the camera sent it.
+  const [sw, sh] = guide && s.turn ? [s.h, s.w] : [s.w, s.h];
+  const z = Math.min(w / sw, h / sh), W = sw * z, H = sh * z, x = (w - W) / 2, y = (h - H) / 2;
   if (guide) {
     // Mirrored, so that moving the board feels natural.
     g.save(); g.translate(w, 0); g.scale(-1, 1);
@@ -489,7 +494,11 @@ function paintCamera() {
     g.restore();
     return aim(g, r, q => [w - x - q[0] * W, y + q[1] * H], w, h);
   }
-  if (img) g.drawImage(img, x, y, W, H);
+  if (img && s.turn) {
+    g.save(); g.translate(w / 2, h / 2); g.rotate(s.turn * Math.PI / 180);
+    g.drawImage(img, -H / 2, -W / 2, H, W);
+    g.restore();
+  } else if (img) g.drawImage(img, x, y, W, H);
   const at = i => [x + s.points[i][0] * z, y + s.points[i][1] * z];
   const sees = (i, min) => s.points[i]?.[2] >= min;
   const groups = new Map([[BLUE, []], [null, []], [ORANGE, []]]), lost = [];
@@ -607,13 +616,14 @@ function useSettings(j) {
   put("v-tall", cm + " cm");
   if (document.activeElement !== $("lead")) $("lead").value = j.lead;
   put("v-lead", j.lead ? j.lead + " ms" : "オフ");
+  if (document.activeElement !== $("turn")) $("turn").value = j.turn;
   put("v-elbows", j.elbows ? "オン" : "オフ");
   put("elbows", j.elbows ? "オフにする" : "オンにする");
   $("here").toggleAttribute("hidden", !found());
   if (!found()) return put("now-place", "今の高さと傾きは、HMDを被って歩くと自動でわかります。");
   $("here").setAttribute("transform", `translate(40 ${170 - 70 * h}) rotate(${p})`);
   put("v-place", `今 ${h.toFixed(1)} m・${Math.round(p)}°`);
-  const tips = [h > 2.4 && "低く", p > 42 && "上向きに"].filter(Boolean);
+  const tips = [h > 2.4 && "低く", p > 42 && "上向きに", h < .6 && "高く"].filter(Boolean);
   put("now-place", `今は高さ ${h.toFixed(1)} m、下向き ${Math.round(p)}°(図の橙色)。` + (tips.length ? `もう少し${tips.join("、")}すると、精度が上がります。` : "ちょうどよい位置です。"));
 }
 async function loadSettings() {
@@ -649,6 +659,16 @@ $("elbows").onclick = async () => {
     useSettings(j);
     j.elbows === want ? say("o-elbows", "保存しました。") : say("o-elbows", "保存できませんでした。", true);
   } catch { say("o-elbows", FAILED, true); }
+};
+
+$("turn").onchange = async e => {
+  const want = +e.target.value;
+  try {
+    const j = await (await call("/settings", { turn: want })).json();
+    e.target.blur();
+    useSettings(j);
+    j.turn === want ? say("o-turn", "保存しました。起動し直すので、映像が戻るまで少し待ってください。") : say("o-turn", "保存できませんでした。", true);
+  } catch { say("o-turn", FAILED, true); }
 };
 
 $("again").onclick = async () => {

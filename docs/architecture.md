@@ -29,7 +29,7 @@
 | `capture.rs` | GStreamerからのフレーム取得 | V4L2 / CSI / nvvidconv |
 | `hwjpeg.rs`, `shim/nvjpg.cpp`, `shim/crop.cu` | JPEG専用回路での展開と、GPUでの切り出し。feature `jetson` が無効なら `shim/no_jetson.cpp` | NVJPG / CUDA |
 | `jpeg.rs`, `shim/jpeg.cpp` | libjpeg-turboでの展開。専用回路が使えない時の代わり | |
-| `image.rs` | CPUでの切り出しと正規化。入力1画素を3x3点の平均で作る。`shim/crop.cu` と揃える | arm64 |
+| `image.rs` | CPUでの切り出しと正規化。入力1画素を3x3点の平均で作る。`shim/crop.cu` と揃える。縦に置いたカメラの映像は、切り出す時に起こす (`Turn`)。これより後の座標は、すべて起こした映像のもの | arm64 |
 | `detect.rs` | 人の検出 | TensorRT |
 | `pose.rs` | 使えるネットワーク (`Network`) と、結果の復号。RTMW3Dの奥行きは `(bin / (bins/2) - 1) * 2.1744869` m (MMPose SimCC3DLabel) | TensorRT |
 | `head.rs`, `shim/head.cpp` | DLA用モデルの後段をCPUで計算 | arm64 (fp16) |

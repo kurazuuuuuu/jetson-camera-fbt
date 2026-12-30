@@ -46,6 +46,8 @@ pub struct Settings {
     pub cam_pitch: f32,
     /// 1 to send elbow trackers. Arms are too fast for them to be good.
     pub elbows: f32,
+    /// Degrees clockwise that make the picture upright: 0, or 90 or 270 for a camera on its side.
+    pub turn: f32,
     /// How far ahead of now trackers are sent, ms, to make up for the time until they are seen.
     pub lead: f32,
 }
@@ -58,19 +60,21 @@ impl Default for Settings {
             cam_height: 1.0,
             cam_pitch: 0.0,
             elbows: 0.0,
+            turn: 0.0,
             lead: 0.0,
         }
     }
 }
 
 impl Settings {
-    pub fn fields(&mut self) -> [(&'static str, &mut f32, f32, f32); 6] {
+    pub fn fields(&mut self) -> [(&'static str, &mut f32, f32, f32); 7] {
         [
             ("user_height", &mut self.user_height, 1.0, 2.3),
             ("hfov", &mut self.hfov, 30.0, 150.0),
             ("cam_height", &mut self.cam_height, 0.0, 3.0),
             ("cam_pitch", &mut self.cam_pitch, -60.0, 60.0),
             ("elbows", &mut self.elbows, 0.0, 1.0),
+            ("turn", &mut self.turn, 0.0, 270.0),
             ("lead", &mut self.lead, 0.0, 50.0),
         ]
     }
@@ -104,8 +108,10 @@ impl Settings {
 #[derive(Default, Serialize)]
 pub struct State {
     pub error: Option<&'static str>,
+    /// Size of the upright picture, and the degrees clockwise that make the JPEG so.
     pub w: usize,
     pub h: usize,
+    pub turn: u16,
     pub fps: f32,
     pub ms: f32,
     pub age_ms: f32,
@@ -611,13 +617,14 @@ async fn jpeg(u: &Latest, width: usize, quality: u8) -> Option<Cow<'_, [u8]>> {
 }
 
 fn encode(f: &Frame, width: usize, quality: u8) -> std::io::Result<Vec<u8>> {
-    let k = f.w.div_ceil(width).max(1);
-    let (w, h) = (f.w / k, f.h / k);
+    let (across, down) = f.sent();
+    let k = across.div_ceil(width).max(1);
+    let (w, h) = (across / k, down / k);
     let mut px = Vec::with_capacity(w * h * 4);
     f.with_pixels(|data| {
         for y in 0..h {
             for x in 0..w {
-                let o = (y * k * f.w + x * k) * 4;
+                let o = (y * k * across + x * k) * 4;
                 px.extend_from_slice(&data[o..o + 4]);
             }
         }

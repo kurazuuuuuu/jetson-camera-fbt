@@ -30,6 +30,8 @@ const SILENT: Duration = Duration::from_secs(15);
 const STOPPING: Duration = Duration::from_secs(12);
 /// A round of watching takes a tenth of a second.
 const PAUSED: Duration = Duration::from_secs(2);
+/// Exit code of a tracker that did nothing wrong and wants to be started again at once.
+pub const AGAIN: i32 = 75;
 /// Between two starts; the last one repeats.
 const PAUSES: [u64; 5] = [1, 2, 5, 15, 30];
 /// Without having run at all in between: then the setup is wrong, not the luck.
@@ -250,6 +252,11 @@ fn watch(limits: &Limits, mut command: impl FnMut(Option<(&str, bool)>) -> Comma
         }
         let why = match how {
             End::Exit(s) if s.success() => return Ok(()),
+            End::Exit(s) if s.code() == Some(AGAIN) => {
+                never_ran = 0;
+                last = Some(("asked for a new start".into(), ran));
+                continue;
+            }
             End::Exit(s) => match s.signal() {
                 Some(n) => format!("ended by signal {n}"),
                 None => format!("failed with code {}", s.code().unwrap_or(-1)),

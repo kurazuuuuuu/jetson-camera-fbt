@@ -3,6 +3,88 @@
 /// Tightly packed BGRx, width and height.
 pub type Picture<'a> = (&'a [u8], usize, usize);
 
+/// How far a picture has to be turned clockwise to be upright, because the camera stands on its side.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Turn {
+    #[default]
+    None = 0,
+    Right = 90,
+    Left = 270,
+}
+
+impl Turn {
+    /// From degrees.
+    pub fn new(v: f32) -> Self {
+        match v as i32 {
+            90 => Self::Right,
+            270 => Self::Left,
+            _ => Self::None,
+        }
+    }
+    /// Width and height after turning, or before.
+    pub fn size(self, w: usize, h: usize) -> (usize, usize) {
+        if self == Self::None {
+            (w, h)
+        } else {
+            (h, w)
+        }
+    }
+    /// Where the camera's own picture has a crop of `w` x `h` pixels of the upright one.
+    fn lying(self, (_, across, down): Picture, c: Crop, w: usize, h: usize) -> Crop {
+        let end =
+            |size: usize, from: f32, n: usize| (size - 1) as f32 - from - (n - 1) as f32 * c.step;
+        let (x0, y0) = match self {
+            Self::None => (c.x0, c.y0),
+            Self::Right => (c.y0, end(down, c.x0, w)),
+            Self::Left => (end(across, c.y0, h), c.x0),
+        };
+        Crop { x0, y0, ..c }
+    }
+}
+
+/// Cuts with `cut` in the camera's own picture and turns the few pixels of the result, which is much
+/// less work than turning the picture.
+fn turned<T: Copy + Default>(
+    (f, turn): (Picture, Turn),
+    c: Crop,
+    (w, h): (usize, usize),
+    out: &mut [T],
+    cut: impl FnOnce(Crop, usize, usize, &mut [T]),
+) {
+    if turn == Turn::None {
+        return cut(c, w, h, out);
+    }
+    let mut lying = vec![T::default(); out.len()];
+    cut(turn.lying(f, c, w, h), h, w, &mut lying);
+    for (from, to) in lying.chunks(w * h).zip(out.chunks_mut(w * h)) {
+        for (i, o) in to.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            *o = match turn {
+                Turn::Left => from[x * h + h - 1 - y],
+                _ => from[(w - 1 - x) * h + y],
+            };
+        }
+    }
+}
+
+/// The picture made upright.
+#[cfg(test)]
+pub fn upright((data, w, h): Picture, turn: Turn) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let (across, down) = turn.size(w, h);
+    for v in 0..down {
+        for u in 0..across {
+            let (x, y) = match turn {
+                Turn::None => (u, v),
+                Turn::Right => (v, h - 1 - u),
+                Turn::Left => (w - 1 - v, u),
+            };
+            out.extend_from_slice(&data[(y * w + x) * 4..][..4]);
+        }
+    }
+    out
+}
+
 /// Source region mapped onto the network input: src = origin + dst * step.
 #[derive(Clone, Copy, Debug)]
 pub struct Crop {
@@ -69,22 +151,34 @@ fn halves(v: [f32; 4]) -> [u16; 4] {
 /// Each pixel is the mean of 3x3 points, `step / 3` apart, because a single one would skip most of the
 /// picture and turn noise and small movements into shaking joints. Points are bilinear; outside the
 /// frame they are `pad`.
-pub fn crop_to_chw(f: Picture, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [f32]) {
+pub fn crop_to_chw(f: Picture, turn: Turn, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [f32]) {
     assert_eq!(out.len(), 3 * w * h);
-    let (r, rest) = out.split_at_mut(w * h);
-    let (g, b) = rest.split_at_mut(w * h);
-    crop(f, c, w, h, n, |size| {
-        let gb = g.chunks_mut(size).zip(b.chunks_mut(size));
-        r.chunks_mut(size)
-            .zip(gb)
-            .map(|(r, (g, b))| Planar([r, g, b]))
+    turned((f, turn), c, (w, h), out, |c, w, h, out| {
+        let (r, rest) = out.split_at_mut(w * h);
+        let (g, b) = rest.split_at_mut(w * h);
+        crop(f, c, w, h, n, |size| {
+            let gb = g.chunks_mut(size).zip(b.chunks_mut(size));
+            r.chunks_mut(size)
+                .zip(gb)
+                .map(|(r, (g, b))| Planar([r, g, b]))
+        });
     });
 }
 
 /// The same for engines with half inputs.
-pub fn crop_to_half(f: Picture, c: Crop, w: usize, h: usize, n: &Norm, out: &mut [[u16; 16]]) {
+pub fn crop_to_half(
+    f: Picture,
+    turn: Turn,
+    c: Crop,
+    w: usize,
+    h: usize,
+    n: &Norm,
+    out: &mut [[u16; 16]],
+) {
     assert_eq!(out.len(), w * h);
-    crop(f, c, w, h, n, |size| out.chunks_mut(size).map(Interleaved));
+    turned((f, turn), c, (w, h), out, |c, w, h, out| {
+        crop(f, c, w, h, n, |size| out.chunks_mut(size).map(Interleaved));
+    });
 }
 
 /// `bands` splits the output into parts of the given number of pixels.
@@ -209,6 +303,16 @@ mod tests {
     }
 
     #[test]
+    fn turns_pictures() {
+        // Two rows of three pixels.
+        let data: Vec<u8> = (1..=6).flat_map(|v| [v; 4]).collect();
+        let turned = |t| -> Vec<u8> { upright((&data, 3, 2), t).chunks(4).map(|p| p[0]).collect() };
+        assert_eq!(turned(Turn::new(0.0)), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(turned(Turn::new(90.0)), [4, 1, 5, 2, 6, 3]);
+        assert_eq!(turned(Turn::new(270.0)), [3, 6, 2, 5, 1, 4]);
+    }
+
+    #[test]
     fn both_layouts_hold_the_same_picture() {
         let (w, h) = (48, 64);
         let data: Vec<_> = (0..40 * 50 * 4).map(|i| (i * 7 % 251) as u8).collect();
@@ -225,13 +329,22 @@ mod tests {
             std: [58.0, 57.0, 56.0],
             pad: 7.0,
         };
-        let (mut a, mut b) = (vec![0.0; 3 * w * h], vec![[0; 16]; w * h]);
-        crop_to_chw(f, c, w, h, &n, &mut a);
-        crop_to_half(f, c, w, h, &n, &mut b);
-        for (i, p) in b.iter().enumerate() {
-            let v = [a[i], a[w * h + i], a[2 * w * h + i], 0.0];
-            assert_eq!(p[..4], halves(v));
-            assert_eq!(p[4..], [0; 12]);
+        let cut = |f: Picture, turn| {
+            let (mut a, mut b) = (vec![0.0; 3 * w * h], vec![[0; 16]; w * h]);
+            crop_to_chw(f, turn, c, w, h, &n, &mut a);
+            crop_to_half(f, turn, c, w, h, &n, &mut b);
+            for (i, p) in b.iter().enumerate() {
+                let v = [a[i], a[w * h + i], a[2 * w * h + i], 0.0];
+                assert_eq!(p[..4], halves(v));
+                assert_eq!(p[4..], [0; 12]);
+            }
+            a
+        };
+        let a = cut(f, Turn::None);
+        // The same picture from a camera on its side.
+        for (turn, back) in [(Turn::Right, Turn::Left), (Turn::Left, Turn::Right)] {
+            let b = cut((&upright(f, back), 50, 40), turn);
+            assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3));
         }
         // The nine points one by one, as on the GPU.
         let point = |x: f32, y: f32| {

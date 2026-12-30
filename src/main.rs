@@ -36,6 +36,7 @@ mod web;
 use anyhow::{Context, Result};
 use capture::is_live;
 use clap::{Parser, ValueEnum};
+use image::Turn;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -132,11 +133,12 @@ struct Args {
 ///
 /// The feeder says when to take a frame, so the tracker always gets the newest one instead of
 /// one that aged while the previous inference ran.
-fn grab(a: &Args, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
+fn grab(a: &Args, turn: Turn, mut feed: pipeline::Feeder, web: &web::Shared) -> Result<()> {
     let live = is_live(&a.input);
     loop {
         let r = capture::Capture::open(&a.input, a.width, a.height, a.fps, a.demo).and_then(
             |mut cap| {
+                cap.turn = turn;
                 cap.circuit = (a.jpeg == Jpeg::Circuit).then(capture::Circuit::new);
                 loop {
                     if !feed.wait() {
@@ -278,6 +280,7 @@ fn main() -> Result<()> {
     });
     kept();
     match r {
+        Ok(Ok(TURNED)) => std::process::exit(supervise::AGAIN),
         Ok(r) => r.map(drop),
         Err(p) => std::panic::resume_unwind(p),
     }
@@ -355,6 +358,8 @@ fn about(a: &Args, memo: &str, previous: Option<String>, reason: Option<String>)
 
 type About = Vec<(&'static str, String)>;
 
+const TURNED: &str = "the camera was turned";
+
 /// Tracks until the input ends or somebody stops it; returns why.
 fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
     let started = Instant::now();
@@ -373,6 +378,16 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
     let mut link = steamvr::Link::new(a.lan, a.rate).context("driver socket")?;
     let placement = a.config.with_file_name("camera.conf");
     let mut placed = std::fs::read_to_string(&placement).unwrap_or_default();
+    // Everything measured in the picture depends on it, so another one takes a new start, and a place
+    // that was found with another one is worth nothing.
+    let turn = Turn::new(shared.settings.lock().unwrap().turn);
+    let mark = format!("turn={}\n", turn as u16);
+    let found = placed.split_whitespace().find(|w| w.starts_with("turn="));
+    if found.unwrap_or("turn=0") != mark.trim_end() && !placed.is_empty() {
+        eprintln!("the camera was turned, so its place has to be found again");
+        placed.clear();
+        disk.save(&placement, String::new());
+    }
     let mut placed_at = Instant::now();
     let setup = tracking::Setup {
         tuning: a.tuning,
@@ -405,7 +420,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         let start = session::Start {
             setup,
             settings: *shared.settings.lock().unwrap(),
-            lens: *shared.lens.lock().unwrap(),
+            lens: shared.lens.lock().unwrap().map(|l| l.turned(turn)),
         };
         recorder = Some(record::Recorder::new(
             disk.clone(),
@@ -429,7 +444,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
     let feed = pipeline::Feeder::new(det, net.clone(), slots, tx, replies, is_live(&a.input));
     let grabber = {
         let (a, shared) = (a.clone(), shared.clone());
-        std::thread::spawn(move || grab(&a, feed, &shared))
+        std::thread::spawn(move || grab(&a, turn, feed, &shared))
     };
     let mut workers = Workers {
         reply: Some(reply),
@@ -441,6 +456,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
     let (mut t_prep, mut t_queue, mut t_idle, mut t_age) = (vec![], vec![], vec![], vec![]);
     let mut gpu_free: Option<Instant> = None;
     let (mut n, mut lost, mut fps) = (0usize, 0usize, 0.0f32);
+    let mut turned = false;
     let mut start = Instant::now();
     let mut last = Instant::now();
     let ms = |t: Instant| t.elapsed().as_secs_f32() * 1e3;
@@ -496,6 +512,10 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         // Not before the pose is there: the newer the HMD's position, the better.
         let packets = link.poll();
         let s = *shared.settings.lock().unwrap();
+        if Turn::new(s.turn) != turn && supervise::supervised() {
+            turned = true;
+            break;
+        }
         let input = tracking::Input {
             at: arrived,
             camera_t: frame.t,
@@ -505,7 +525,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
             packets: &packets,
             realign: shared.realign.swap(false, Relaxed),
             settings: s,
-            lens: *shared.lens.lock().unwrap(),
+            lens: shared.lens.lock().unwrap().map(|l| l.turned(turn)),
         };
         let t = Instant::now();
         let out = tracking.step(&input);
@@ -532,7 +552,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
         }
         if placed_at.elapsed() > Duration::from_secs(10) {
             placed_at = Instant::now();
-            if let Some(c) = tracking.calib.proven().map(|c| c.to_text()) {
+            if let Some(c) = tracking.calib.proven().map(|c| c.to_text() + &mark) {
                 if c != placed {
                     disk.save(&placement, c.clone());
                     placed = c;
@@ -559,6 +579,7 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
             error: None,
             w: frame.w,
             h: frame.h,
+            turn: turn as u16,
             fps,
             ms: t_pose.last().copied().unwrap_or(0.0),
             age_ms: age,
@@ -590,7 +611,9 @@ fn track(a: Arc<Args>, disk: &record::Disk) -> Result<&'static str> {
     report("decode", &mut t_decode);
     report("post", &mut t_post);
     report("age", &mut t_age);
-    Ok(if supervise::stopping() {
+    Ok(if turned {
+        TURNED
+    } else if supervise::stopping() {
         "asked to stop"
     } else if a.frames.is_some_and(|max| n >= max) {
         "enough frames"

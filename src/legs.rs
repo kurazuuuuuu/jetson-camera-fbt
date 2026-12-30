@@ -64,9 +64,10 @@ const DEAD: f32 = 12.0;
 const LOOK: f32 = 20.0;
 /// Better is this: shoulders are equally high, give or take SHOULDERS m, so from above or below the
 /// picture shows which is nearer. A raised elbow lifts its shoulder by up to SHRUG m, and shoulders
-/// tilt with a torso that leans.
+/// tilt with a torso that leans to the side, by LEANING of its angle.
 const SHOULDERS: f32 = 0.02;
 const SHRUG: f32 = 0.06;
+const LEANING: f32 = 0.5;
 /// Hips are too narrow for that. They take part in the turn of the chest: this share of it when
 /// standing and when seated.
 const HIPS_FOLLOW: [f32; 2] = [0.65, 0.25];
@@ -150,6 +151,12 @@ fn beyond(a: f32, dead: f32) -> f32 {
     a.signum() * (a.abs() - dead).max(0.0)
 }
 
+/// The turn of a line whose left and right may be mistaken for each other. Beyond 60 degrees it
+/// becomes smaller, to 0 at 90, so that nothing jumps where one reading changes to the other.
+fn fold(a: f32) -> f32 {
+    let a = (a + 90.0).rem_euclid(180.0) - 90.0;
+    a.signum() * a.abs().min(2.0 * (90.0 - a.abs()))
+}
 /// Where a line from left to right looks, degrees.
 fn front(l: V3, r: V3) -> f32 {
     yaw([l[2] - r[2], 0.0, r[0] - l[0]])
@@ -164,9 +171,9 @@ fn shoulder_line(rays: [V3; 2], z: f32, sd: f32, width: f32, guess: f32) -> f32 
     let far = (slope * z * (l[1] - r[1]) * a - width * guess.to_radians().sin() * b)
         / (slope * slope * a + b);
     let to = front(mul(l, z - 0.5 * far), mul(r, z + 0.5 * far));
-    // Seen the wrong way round, the line must not turn the chest around.
-    let off = beyond(to - guess, 0.0);
-    guess + off.signum() * off.abs().min(180.0 - off.abs())
+    // Much narrower than shoulders are: one of them is hidden and was put next to the other.
+    let span = (l[0] - r[0]).hypot((l[1] - r[1]) / slope.abs().max(0.1)) * z / width;
+    guess + (span / 0.7).min(1.0) * fold(to - guess)
 }
 
 /// Points on the ray at distance `l` from `p`; the nearest point if the ray passes further away.
@@ -723,21 +730,24 @@ impl Solver {
             out[b..b + 3].copy_from_slice(&y);
         }
         let to = yaw(self.heading);
-        let mut chest = beyond(front(x[0], x[1]) - to, DEAD);
+        let mut chest = beyond(fold(front(x[0], x[1]) - to), DEAD);
         if let Some(f) = at.face {
             let look = yaw(self.q.map(|a| dot(a, f)));
             chest = 0.5 * (chest + beyond(look - to, LOOK));
         }
         let width = shape.shoulders * h;
         let spine = sub(add(x[0], x[1]), add(x[6], x[7]));
-        let lean = spine[0].hypot(spine[2]) / norm(spine).max(1e-3);
+        // How far it leans to the side of the chest, as a share of its length.
+        let (sin, cos) = (to + chest).to_radians().sin_cos();
+        let aside = (spine[0] * cos - spine[2] * sin) / norm(spine).max(1e-3);
         // From an arm that hangs to one held out.
         let arm =
             |i: usize| ((x[i + 2][1] - x[i][1]) / (shape.upper_arm * h) + 0.7).clamp(0.0, 1.0);
+        let sure = ((k[5][2].min(k[6][2]) - 0.3) / 0.4).clamp(0.05, 1.0);
         let sd = SHOULDERS
             .hypot(SHRUG * arm(0).max(arm(1)))
-            .hypot(0.5 * width * lean * lean)
-            / trust[5].min(trust[6]);
+            .hypot(LEANING * width * aside)
+            / sure;
         let depth = 0.5 * (x[0][2] + x[1][2]);
         chest = shoulder_line([ray[5], ray[6]], depth, sd, width, to + chest) - to;
         chest = beyond(chest, 0.0);
@@ -936,6 +946,38 @@ mod tests {
         assert!(off(look(220.0, 0.0, false), 180.0) < 1.0);
         // Left and right mistaken for each other: no turning around.
         assert!(off(look(200.0, 0.8, true), 180.0) < 25.0);
+    }
+
+    #[test]
+    fn mistaken_shoulders_do_not_turn_the_chest() {
+        let turned = |swap: bool| {
+            let mut s = Solver::new(Shape::default());
+            let mut p = person();
+            // Turned by 5 degrees, seen from 0.5 m above.
+            for (i, side) in [(5, 1.0), (6, -1.0)] {
+                p[i][2] += side * 0.087 * p[5][0].abs();
+            }
+            let up = 0.5 + p[5][1];
+            p.iter_mut().for_each(|p| p[1] -= up);
+            for n in 0..200 {
+                if swap && n == 100 {
+                    p.swap(5, 6);
+                }
+                let k = p.map(|p| [p[0] / p[2], -p[1] / p[2], 0.9]);
+                let at = Anchor {
+                    hmd: cam(p[0]),
+                    face: Some([0.0, 0.0, -1.0]),
+                    hands: [None; 2],
+                    up: [0.0, -1.0, 0.0],
+                    height: 1.0 + up,
+                };
+                s.step(&k, &at, H, 780.0, 0.01);
+            }
+            s.turn[1].abs()
+        };
+        let (right, wrong) = (turned(false), turned(true));
+        eprintln!("chest: {right}, with shoulders swapped {wrong}");
+        assert!(right < 15.0 && wrong < 30.0, "{right} {wrong}");
     }
 
     #[test]

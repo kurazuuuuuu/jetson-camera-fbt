@@ -138,6 +138,19 @@ const PLACE: f32 = 0.3;
 const PLACE_AWAY: f32 = 12.0;
 const REST: f32 = 0.05;
 const REST_TIME: f32 = 0.15;
+/// Of someone who sits, a foot rises along the line of sight when the knee is raised, and only the
+/// knee shows it: at the end of the thigh it is too high for the shin to reach the floor. The gap has
+/// to exceed GAP, m, because hips and bones are not known better, and counts in full from twice that.
+/// The knee may be in two places. Wrong are those behind the leg by more than BEHIND, m, and less
+/// likely, by the share STAY of the distance, those further from where it was.
+const GAP: f32 = 0.12;
+const BEHIND: f32 = 0.03;
+const STAY: f32 = 0.5;
+/// Confidence of a knee that begins to count for this, and that counts in full.
+const KNEE_SEEN: [f32; 2] = [0.3, 0.6];
+/// A foot that rests on the floor is held where it is until it is seen this far away, m, and then
+/// follows without delay. The faster it moves and the higher it is, the less it is held.
+const HOLD: f32 = 0.01;
 /// Time constant for showing a change of branch, s.
 const BLEND: f32 = 0.12;
 /// Fastest knees and ankles, m/s: when they rest in the picture, and how much more per m/s seen.
@@ -299,11 +312,25 @@ pub struct Solver {
     fade: [[V3; 2]; 2],
     /// Knees and ankles as last given out.
     given: Option<[V3; 4]>,
+    /// Where the ankles were last shown.
+    held: [Option<V3>; 2],
     gates: [Gate; 23],
     smooth: [[OneEuro; 2]; 23],
     /// Previous picture coordinates, and speed across the picture in m/s.
     uv: Option<[[f32; 2]; 23]>,
     speed: [f32; 23],
+}
+
+/// What the height of a knee says about its foot needs this.
+#[derive(Clone, Copy)]
+struct Knee {
+    ray: V3,
+    was: V3,
+    /// From 0 to 1.
+    seen: f32,
+    /// Lengths of the bones, m.
+    thigh: f32,
+    shin: f32,
 }
 
 struct Obs<'a> {
@@ -334,6 +361,7 @@ impl Solver {
             hmd: None,
             fade: [[[0.0; 3]; 2]; 2],
             given: None,
+            held: [None; 2],
             gates: [Gate::default(); 23],
             smooth: [[OneEuro::new(MIN_CUTOFF, BETA); 2]; 23],
             uv: None,
@@ -394,8 +422,27 @@ impl Solver {
         }
         n.add(&[(i, [0.0, 1.0, 0.0])], y, w);
     }
+    /// How far towards the camera an ankle that would stand at `stand` has to come for the shin to
+    /// reach the knee. `ahead` is where the body faces.
+    fn gap(&self, hip: V3, knee: Knee, stand: V3, ahead: V3) -> f32 {
+        let at = sphere(hip, knee.thigh, knee.ray);
+        let off = at.map(|k| norm(sub(k, knee.was)));
+        let cost = [0, 1].map(|i| {
+            let reach = norm(stand) - norm(sphere(at[i], knee.shin, stand)[1]);
+            let behind = dot(ahead, sub(mul(add(hip, stand), 0.5), at[i]));
+            reach.max(0.0) + (behind - BEHIND).max(0.0) + STAY * (off[i] - off[0].min(off[1]))
+        });
+        cost[0].min(cost[1])
+    }
     /// Where on their rays the ankles are; `floor` is the height of a standing one.
-    fn lift(&mut self, hips: [V3; 2], rays: [V3; 2], floor: f32, dt: f32) -> [V3; 2] {
+    fn lift(
+        &mut self,
+        hips: [V3; 2],
+        knees: [Knee; 2],
+        rays: [V3; 2],
+        floor: f32,
+        dt: f32,
+    ) -> [V3; 2] {
         let ahead = mul(self.heading, 1.0 / norm(self.heading).max(0.3));
         let right = [ahead[2], 0.0, -ahead[0]];
         let rays = rays.map(|r| mul(r, 1.0 / norm(r)));
@@ -409,6 +456,9 @@ impl Solver {
         // One foot is on the floor.
         let both = back[0].min(back[1]).max(0.0);
         back = back.map(|b| b - both);
+        // The same for what the shins lack, which also removes what is wrong with both legs.
+        let gap: [f32; 2] = std::array::from_fn(|i| self.gap(hips[i], knees[i], stand[i], ahead));
+        let gap = gap.map(|g| g - gap[0].min(gap[1]));
         std::array::from_fn(|i| {
             let d = sub(stand[i], hips[i]);
             let up = (back[i] - PLANTED).max(0.0);
@@ -421,7 +471,11 @@ impl Solver {
             // Per m towards the camera: height won, and distance beyond what lifting takes.
             let (high, near) = (-r[1], r[2] - LIFT_FORWARD * r[1] * ahead[2]);
             let along = (up / near.max(0.3)).min(LIFT_MAX / high.max(0.05));
-            sub(stand[i], mul(r, along))
+            let gap = knees[i].seen * (2.0 * (gap[i] - GAP)).min(gap[i]).max(0.0);
+            sub(
+                stand[i],
+                mul(r, along.max(gap.min(LIFT_MAX / high.max(0.05)))),
+            )
         })
     }
 
@@ -517,7 +571,15 @@ impl Solver {
             }
         }
         let (mut x, mut pred) = (pred, pred);
-        let feet = self.lift([x[6], x[7]], [ray[15], ray[16]], fl + shape.ankle * h, dt);
+        let knees = [0, 1].map(|i| Knee {
+            ray: ray[i + 13],
+            was: x[i + 8],
+            seen: ((k[i + 13][2] - KNEE_SEEN[0]) / (KNEE_SEEN[1] - KNEE_SEEN[0])).clamp(0.0, 1.0),
+            thigh: shape.thigh * h,
+            shin: shape.shin * h,
+        });
+        let ankles = [ray[15], ray[16]];
+        let feet = self.lift([x[6], x[7]], knees, ankles, fl + shape.ankle * h, dt);
         for i in 0..2 {
             let r = ray[i + 15];
             let shallow = (1.0 + r[1] / norm(r) / SHALLOW).clamp(0.0, 1.0);
@@ -859,6 +921,20 @@ impl Solver {
             }
         }
         self.given = Some([out[13], out[14], out[15], out[16]]);
+        // The held place follows as far as the foot leaves it by more than its share of HOLD.
+        for side in 0..2 {
+            let (an, toe) = (15 + side, 17 + 3 * side);
+            let up = (out[an][1] - fl - shape.ankle * h).max(0.0) / RAISED;
+            let fast = self.speed[an] / FLOOR_SPEED;
+            let hold = HOLD / ((1.0 + up * up) * (1.0 + fast * fast));
+            let d = sub(self.held[side].unwrap_or(out[an]), out[an]);
+            let d = [d[0], 0.0, d[2]];
+            let back = mul(d, (hold / norm(d).max(1e-6)).min(1.0));
+            self.held[side] = Some(add(out[an], back));
+            for p in [an, toe, toe + 1, toe + 2] {
+                out[p] = add(out[p], back);
+            }
+        }
         std::array::from_fn(|i| (k[i][2] > THR * 0.7).then(|| self.cam(out[i])))
     }
 }
@@ -1014,6 +1090,60 @@ mod tests {
         }
         eprintln!("low camera: hips {hips}, foot {foot}");
         assert!(hips < 0.12 && foot < 0.4, "{hips} {foot}");
+    }
+
+    /// Someone sits, turned aside, below a high camera and raises a knee. The ankle moves along the
+    /// line of sight then. The other foot rests, although its keypoints do not.
+    #[test]
+    fn seated() {
+        let (shape, mut s) = (Shape::default(), Solver::new(Shape::default()));
+        let (thigh, shin, floor) = (shape.thigh * H, shape.shin * H, -1.9);
+        let ankle = floor + shape.ankle * H;
+        let ahead = [0.7, 0.0, -0.7];
+        let mut p = person();
+        let sink = ankle + shin - p[11][1];
+        for p in &mut p[..13] {
+            *p = [
+                0.7 * (p[0] + p[2] - 2.6),
+                p[1] + sink,
+                1.9 + 0.7 * (p[2] - 2.6 - p[0]),
+            ];
+        }
+        let (mut raised, mut rest) = (0.0, vec![]);
+        for n in 0..500 {
+            let bend = (0.01 * (n as f32 - 350.0)).clamp(0.0, 0.6);
+            for (side, bend) in [(0, 0.0), (1, bend)] {
+                let up = [0.0, thigh * bend.sin(), 0.0];
+                let knee = add(add(p[11 + side], mul(ahead, thigh * bend.cos() / 0.99)), up);
+                let an = sub(knee, [0.004 * (n as f32 * 0.1).sin(), shin, 0.0]);
+                (p[13 + side], p[15 + side]) = (knee, an);
+                let b = 17 + 3 * side;
+                for (p, far) in p[b..b + 3].iter_mut().zip([0.15, 0.13, -0.06]) {
+                    *p = add(an, mul(ahead, far));
+                    p[1] -= (shape.ankle - 0.012) * H;
+                }
+            }
+            let k = p.map(|p| [p[0] / p[2], -p[1] / p[2], 0.9]);
+            let at = Anchor {
+                hmd: cam(p[0]),
+                face: None,
+                hands: [None; 2],
+                up: [0.0, -1.0, 0.0],
+                height: -floor,
+            };
+            let out = s.step(&k, &at, H, 780.0, 0.01);
+            raised = -out[16].unwrap()[1] - ankle;
+            if n > 250 {
+                rest.push(cam(out[15].unwrap()));
+            }
+        }
+        let true_height = p[16][1] - ankle;
+        let moved = rest
+            .iter()
+            .map(|p| norm(sub(*p, rest[0])))
+            .fold(0.0, f32::max);
+        eprintln!("seated: raised {raised} of {true_height}, the other foot moved {moved}");
+        assert!((raised - true_height).abs() < 0.06 && moved < 0.02);
     }
 
     #[test]
